@@ -76,11 +76,7 @@ impl InnerTubeClient {
         json!({ "client": client })
     }
 
-    async fn get_visitor_data(&self) -> Option<String> {
-        if let Some(cached) = self.visitor_data.read().await.clone() {
-            return Some(cached);
-        }
-
+    async fn fetch_fresh_visitor_data(&self) -> Option<String> {
         let resp = self
             .http
             .get("https://www.youtube.com/sw.js_data")
@@ -93,6 +89,18 @@ impl InnerTubeClient {
         let found = extract_visitor_data(&text)?;
         *self.visitor_data.write().await = Some(found.clone());
         Some(found)
+    }
+
+    async fn get_visitor_data(&self) -> Option<String> {
+        if let Some(cached) = self.visitor_data.read().await.clone() {
+            return Some(cached);
+        }
+        self.fetch_fresh_visitor_data().await
+    }
+
+    async fn refresh_visitor_data(&self) -> Option<String> {
+        *self.visitor_data.write().await = None;
+        self.fetch_fresh_visitor_data().await
     }
 
     async fn post_json(
@@ -186,13 +194,40 @@ impl InnerTubeClient {
         suggestions
     }
 
+    /// Fetches YouTube Music Radio tracks (same artist & genre/vibe) for endless autoplay.
     pub async fn fetch_related(&self, video_id: &str) -> Vec<Track> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+
         let body = json!({
+            "context": Self::ytm_context(),
+            "videoId": trimmed,
+            "playlistId": format!("RDAMVM{trimmed}"),
+            "isAudioOnly": true
+        });
+
+        if let Ok(val) = self
+            .post_json(YTM_API_BASE, "next", body, WEB_UA, None, true)
+            .await
+        {
+            let mut tracks = Vec::new();
+            let mut seen = HashSet::new();
+            seen.insert(trimmed.to_string());
+            collect_ytm_radio_tracks(&val, &mut tracks, &mut seen, 35);
+            if !tracks.is_empty() {
+                return tracks;
+            }
+        }
+
+        // Fallback to standard YouTube /next if YTM Radio returned empty
+        let fallback_body = json!({
             "context": Self::web_context(),
-            "videoId": video_id
+            "videoId": trimmed
         });
         let Ok(val) = self
-            .post_json(YOUTUBE_API_BASE, "next", body, WEB_UA, None, false)
+            .post_json(YOUTUBE_API_BASE, "next", fallback_body, WEB_UA, None, false)
             .await
         else {
             return Vec::new();
@@ -200,8 +235,8 @@ impl InnerTubeClient {
 
         let mut tracks = Vec::new();
         let mut seen = HashSet::new();
-        seen.insert(video_id.to_string());
-        collect_tracks_from_value(&val, &mut tracks, &mut seen, 15);
+        seen.insert(trimmed.to_string());
+        collect_tracks_from_value(&val, &mut tracks, &mut seen, 20);
         tracks
     }
 
@@ -262,24 +297,76 @@ impl MusicProvider for InnerTubeClient {
             return Err(CoreError::InvalidInput("Video ID cannot be empty".into()));
         }
 
-        let vd = self.get_visitor_data().await;
-        let body = json!({
-            "context": Self::visionos_context(vd.as_deref()),
-            "videoId": trimmed,
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        });
+        // Attempt 1 with cached visitorData, then auto-refresh visitorData & retry once
+        // if YouTube rejected the stale session.
+        let mut vd = self.get_visitor_data().await;
+        let mut last_reason = String::new();
+        let mut resolved_val: Option<Value> = None;
 
-        let player_val = self
-            .post_json(
-                YOUTUBE_API_BASE,
-                "player",
-                body,
-                VISIONOS_UA,
-                vd.as_deref(),
-                false,
-            )
-            .await?;
+        for attempt in 0..2 {
+            let body = json!({
+                "context": Self::visionos_context(vd.as_deref()),
+                "videoId": trimmed,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+
+            match self
+                .post_json(
+                    YOUTUBE_API_BASE,
+                    "player",
+                    body,
+                    VISIONOS_UA,
+                    vd.as_deref(),
+                    false,
+                )
+                .await
+            {
+                Ok(val) => {
+                    if extract_best_audio_stream(&val, quality, VISIONOS_UA).is_some() {
+                        resolved_val = Some(val);
+                        break;
+                    }
+
+                    let status = val
+                        .pointer("/playabilityStatus/status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("UNKNOWN");
+                    let reason = val
+                        .pointer("/playabilityStatus/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("No audio stream returned");
+                    last_reason = format!("{status}: {reason}");
+
+                    // Age-restricted videos require a signed-in account; don't waste time retrying.
+                    if reason.to_ascii_lowercase().contains("confirm your age")
+                        || reason.to_ascii_lowercase().contains("age-restricted")
+                    {
+                        return Err(CoreError::InvalidInput(format!(
+                            "Age-restricted track ({reason})"
+                        )));
+                    }
+
+                    if attempt == 0 {
+                        vd = self.refresh_visitor_data().await;
+                    }
+                }
+                Err(err) => {
+                    last_reason = err.to_string();
+                    if attempt == 0 {
+                        vd = self.refresh_visitor_data().await;
+                    }
+                }
+            }
+        }
+
+        let player_val = resolved_val.ok_or_else(|| {
+            if last_reason.is_empty() {
+                CoreError::NoAudioStream
+            } else {
+                CoreError::Network(last_reason)
+            }
+        })?;
 
         let stream = extract_best_audio_stream(&player_val, quality, VISIONOS_UA)
             .ok_or(CoreError::NoAudioStream)?;
@@ -598,6 +685,88 @@ fn parse_ytm_song_renderer(r: &Value) -> Option<Track> {
         thumbnail,
         duration_secs,
         plays,
+    })
+}
+
+fn collect_ytm_radio_tracks(
+    val: &Value,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("playlistPanelVideoRenderer") {
+                if let Some(track) = parse_ytm_radio_renderer(renderer) {
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_radio_tracks(child, out, seen, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_radio_tracks(child, out, seen, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_ytm_radio_renderer(r: &Value) -> Option<Track> {
+    let id = r.get("videoId").and_then(Value::as_str)?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let title = extract_text(r.get("title"))?;
+    if title.is_empty() {
+        return None;
+    }
+
+    let artist = r
+        .pointer("/longBylineText/runs/0/text")
+        .or_else(|| r.pointer("/shortBylineText/runs/0/text"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown Artist".to_string());
+
+    let duration_secs = extract_text(r.get("lengthText"))
+        .and_then(|t| parse_duration_str(&t))
+        .unwrap_or(0);
+
+    let thumbnail = r
+        .pointer("/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+    Some(Track {
+        id,
+        title,
+        artist,
+        thumbnail,
+        duration_secs,
+        plays: None,
     })
 }
 

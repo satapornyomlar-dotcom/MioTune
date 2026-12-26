@@ -161,6 +161,8 @@ let playedHistory: Track[] = [];
 let currentTrack: Track | null = null;
 let isSeeking = false;
 let playRequestSeq = 0;
+let consecutiveErrors = 0;
+const recentPlayedIds: string[] = [];
 
 let pendingDesktopUpdate: Update | null = null;
 let pendingReleaseUpdate: ReleaseUpdateInfo | null = null;
@@ -349,7 +351,7 @@ function setPlayIcon(isPlaying: boolean): void {
     : '<path d="M8 5v14l11-7z" />';
 }
 
-function createTrackRow(track: Track): HTMLButtonElement {
+function createTrackRow(track: Track, onClick?: () => void): HTMLButtonElement {
   const row = document.createElement("button");
   row.type = "button";
   row.className = "track-row";
@@ -386,7 +388,11 @@ function createTrackRow(track: Track): HTMLButtonElement {
   row.appendChild(dur);
 
   row.addEventListener("click", () => {
-    void playTrack(track);
+    if (onClick) {
+      onClick();
+    } else {
+      void playTrack(track, { resetQueue: true });
+    }
   });
 
   return row;
@@ -459,9 +465,15 @@ function renderView(): void {
       );
       return;
     }
-    for (const t of likedTracks) {
-      mainViewEl.appendChild(createTrackRow(t));
-    }
+    likedTracks.forEach((t, idx) => {
+      mainViewEl.appendChild(
+        createTrackRow(t, () => {
+          const rest = likedTracks.slice(idx + 1);
+          upNextQueue = shuffleEnabled ? shuffleArray(rest) : rest;
+          void playTrack(t, { resetQueue: false });
+        })
+      );
+    });
     return;
   }
 
@@ -473,7 +485,7 @@ function renderView(): void {
       return;
     }
     for (const t of searchResults) {
-      mainViewEl.appendChild(createTrackRow(t));
+      mainViewEl.appendChild(createTrackRow(t, () => void playTrack(t, { resetQueue: true })));
     }
     return;
   }
@@ -481,12 +493,17 @@ function renderView(): void {
   if (activeTab === "upnext") {
     listHeading.textContent = `Up Next (${upNextQueue.length})`;
     if (upNextQueue.length === 0) {
-      renderEmpty("≡", "Up Next is empty", "Play any song to populate related tracks automatically.");
+      renderEmpty("≡", "Up Next is empty", "Play any song to populate related Radio tracks automatically.");
       return;
     }
-    for (const t of upNextQueue) {
-      mainViewEl.appendChild(createTrackRow(t));
-    }
+    upNextQueue.forEach((t, idx) => {
+      mainViewEl.appendChild(
+        createTrackRow(t, () => {
+          upNextQueue = upNextQueue.slice(idx + 1);
+          void playTrack(t, { resetQueue: false });
+        })
+      );
+    });
     return;
   }
 
@@ -619,18 +636,42 @@ async function handleSearch(query: string): Promise<void> {
   }
 }
 
-async function playTrack(track: Track): Promise<void> {
+interface PlayOptions {
+  resetQueue?: boolean;
+  fromAutoplay?: boolean;
+}
+
+function rememberPlayedId(id: string): void {
+  if (!recentPlayedIds.includes(id)) {
+    recentPlayedIds.push(id);
+    if (recentPlayedIds.length > 80) {
+      recentPlayedIds.shift();
+    }
+  }
+}
+
+async function playTrack(track: Track, options: PlayOptions = {}): Promise<void> {
   if (!isTauriEnv()) {
     showStatus("UI Preview Mode: Audio streaming runs inside the Tauri app.");
     return;
   }
 
+  const { resetQueue = false, fromAutoplay = false } = options;
+
+  if (resetQueue) {
+    upNextQueue = [];
+  }
+  if (!fromAutoplay) {
+    consecutiveErrors = 0;
+  }
+
   if (currentTrack && currentTrack.id !== track.id) {
     playedHistory.push(currentTrack);
-    if (playedHistory.length > 30) {
+    if (playedHistory.length > 50) {
       playedHistory.shift();
     }
   }
+  rememberPlayedId(track.id);
 
   const reqSeq = ++playRequestSeq;
 
@@ -655,6 +696,7 @@ async function playTrack(track: Track): Promise<void> {
       return;
     }
 
+    consecutiveErrors = 0;
     const { selection, playbackUrl, cached } = payload;
     currentTrack = selection.track;
     npTitle.textContent = selection.track.title;
@@ -685,6 +727,12 @@ async function playTrack(track: Track): Promise<void> {
     npArtist.textContent = "Playback failed";
     setPlayIcon(false);
     showStatus(`Stream error: ${String(err)}`, true);
+
+    if (fromAutoplay && consecutiveErrors < 3 && upNextQueue.length > 0) {
+      consecutiveErrors += 1;
+      showStatus(`Skipped unavailable track (${String(err)}). Playing next...`, false);
+      void playNext(true);
+    }
   }
 }
 
@@ -693,7 +741,7 @@ async function populateUpNextAndPrefetch(
   initialRelated: Track[]
 ): Promise<void> {
   let related = initialRelated;
-  if (related.length === 0 && upNextQueue.length < 3) {
+  if (related.length === 0 && upNextQueue.length < 6) {
     try {
       related = await invoke<Track[]>("get_related_tracks", { videoId });
     } catch {
@@ -701,8 +749,8 @@ async function populateUpNextAndPrefetch(
     }
   }
 
-  if (related.length > 0 && upNextQueue.length < 3) {
-    const seen = new Set(playedHistory.map((t) => t.id));
+  if (related.length > 0 && upNextQueue.length < 6) {
+    const seen = new Set<string>(recentPlayedIds);
     seen.add(videoId);
     for (const existing of upNextQueue) {
       seen.add(existing.id);
@@ -739,34 +787,47 @@ function togglePlay(): void {
   }
 }
 
-function playNext(fromEnded = false): void {
+async function playNext(fromEnded = false): Promise<void> {
   if (fromEnded && repeatMode === "one" && currentTrack) {
     audioEl.currentTime = 0;
     void audioEl.play();
     return;
   }
 
-  const next = upNextQueue.shift();
+  let next = upNextQueue.shift();
+
+  // If queue ran dry, dynamically pull fresh YouTube Music Radio tracks for endless playback
+  if (!next && currentTrack && isTauriEnv()) {
+    try {
+      const radio = await invoke<Track[]>("get_related_tracks", {
+        videoId: currentTrack.id,
+      });
+      const seen = new Set<string>(recentPlayedIds);
+      seen.add(currentTrack.id);
+      const fresh = radio.filter((t) => !seen.has(t.id));
+      const pool = fresh.length > 0 ? fresh : radio.filter((t) => t.id !== currentTrack?.id);
+      if (pool.length > 0) {
+        const ordered = shuffleEnabled ? shuffleArray(pool) : pool;
+        next = ordered[0];
+        upNextQueue = ordered.slice(1);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
   if (next) {
     if (repeatMode === "all" && currentTrack) {
       upNextQueue.push(currentTrack);
     }
-    void playTrack(next);
+    await playTrack(next, { resetQueue: false, fromAutoplay: fromEnded });
     return;
   }
 
   if (repeatMode === "all" && playedHistory.length > 0) {
     const first = playedHistory.shift();
     if (first) {
-      void playTrack(first);
-      return;
-    }
-  }
-
-  if (searchResults.length > 0 && currentTrack) {
-    const idx = searchResults.findIndex((t) => t.id === currentTrack?.id);
-    if (idx >= 0 && idx + 1 < searchResults.length) {
-      void playTrack(searchResults[idx + 1]);
+      await playTrack(first, { resetQueue: false, fromAutoplay: fromEnded });
     }
   }
 }
@@ -778,7 +839,7 @@ function playPrev(): void {
   }
   const prev = playedHistory.pop();
   if (prev) {
-    void playTrack(prev);
+    void playTrack(prev, { resetQueue: false });
   }
 }
 
@@ -936,14 +997,14 @@ tabPlaylistsBtn.addEventListener("click", () => {
 likedPlayAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   upNextQueue = likedTracks.slice(1);
-  void playTrack(likedTracks[0]);
+  void playTrack(likedTracks[0], { resetQueue: false });
 });
 
 likedShuffleAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   const list = shuffleArray(likedTracks);
   upNextQueue = list.slice(1);
-  void playTrack(list[0]);
+  void playTrack(list[0], { resetQueue: false });
 });
 
 playlistImportBtn.addEventListener("click", async () => {
@@ -983,7 +1044,9 @@ repeatBtn.addEventListener("click", () => {
 
 playBtn.addEventListener("click", togglePlay);
 prevBtn.addEventListener("click", playPrev);
-nextBtn.addEventListener("click", () => playNext(false));
+nextBtn.addEventListener("click", () => {
+  void playNext(false);
+});
 
 likeBtn.addEventListener("click", async () => {
   if (!currentTrack) return;
@@ -1053,7 +1116,9 @@ popoverSettingsBtn.addEventListener("click", () => {
 
 audioEl.addEventListener("play", () => setPlayIcon(true));
 audioEl.addEventListener("pause", () => setPlayIcon(false));
-audioEl.addEventListener("ended", () => playNext(true));
+audioEl.addEventListener("ended", () => {
+  void playNext(true);
+});
 
 audioEl.addEventListener("timeupdate", () => {
   if (isSeeking) return;
@@ -1146,7 +1211,7 @@ if (isTauriEnv()) {
         togglePlay();
         break;
       case "next":
-        playNext(false);
+        void playNext(false);
         break;
       case "prev":
         playPrev();

@@ -149,6 +149,8 @@ impl MusicProvider for CompositeProvider {
     ) -> Result<StreamSelection, CoreError> {
         match self.innertube.get_audio_stream(video_id, quality).await {
             Ok(selection) => Ok(selection),
+            // Don't waste time trying Piped on age-restricted tracks or bad input
+            Err(err @ CoreError::InvalidInput(_)) => Err(err),
             Err(it_err) => self
                 .piped
                 .get_audio_stream(video_id, quality)

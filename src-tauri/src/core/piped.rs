@@ -18,7 +18,7 @@ pub const DEFAULT_PIPED_INSTANCES: &[&str] = &[
     "https://pipedapi-libre.kavin.rocks",
 ];
 
-const REQUEST_TIMEOUT_SECS: u64 = 3;
+const REQUEST_TIMEOUT_SECS: u64 = 2;
 
 pub struct PipedClient {
     http: Client,
