@@ -49,6 +49,20 @@ struct ToggleLikeResult {
     tracks: Vec<Track>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePlaylistResult {
+    created: SavedPlaylist,
+    playlists: Vec<SavedPlaylist>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TogglePlaylistTrackResult {
+    added: bool,
+    playlists: Vec<SavedPlaylist>,
+}
+
 fn protocol_url_for_key(key: &str) -> String {
     #[cfg(target_os = "windows")]
     {
@@ -338,6 +352,44 @@ async fn delete_playlist(
 }
 
 #[tauri::command]
+async fn create_playlist(
+    name: String,
+    initial_track: Option<Track>,
+    state: State<'_, AppState>,
+) -> Result<CreatePlaylistResult, String> {
+    let (created, playlists) = state
+        .store
+        .create_playlist(&name, initial_track)
+        .map_err(|err| err.to_string())?;
+    Ok(CreatePlaylistResult { created, playlists })
+}
+
+#[tauri::command]
+async fn toggle_track_in_playlist(
+    playlist_id: String,
+    track: Track,
+    state: State<'_, AppState>,
+) -> Result<TogglePlaylistTrackResult, String> {
+    let (added, playlists) = state
+        .store
+        .toggle_track_in_playlist(&playlist_id, track)
+        .map_err(|err| err.to_string())?;
+    Ok(TogglePlaylistTrackResult { added, playlists })
+}
+
+#[tauri::command]
+async fn remove_track_from_playlist(
+    playlist_id: String,
+    track_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedPlaylist>, String> {
+    state
+        .store
+        .remove_track_from_playlist(&playlist_id, &track_id)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
     Ok(state.cache.stats())
 }
@@ -583,6 +635,9 @@ pub fn run() {
             import_playlist,
             list_playlists,
             delete_playlist,
+            create_playlist,
+            toggle_track_in_playlist,
+            remove_track_from_playlist,
             get_cache_stats,
             clear_cache,
             check_release_update,

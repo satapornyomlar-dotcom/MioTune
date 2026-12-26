@@ -134,6 +134,72 @@ impl LocalStore {
         Ok(list)
     }
 
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        initial_track: Option<Track>,
+    ) -> Result<(SavedPlaylist, Vec<SavedPlaylist>), CoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "Playlist name cannot be empty".into(),
+            ));
+        }
+
+        let _guard = self.lock.lock().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_playlists_unlocked();
+        let id = format!("pl_{}", now_ms());
+        let tracks = match initial_track {
+            Some(t) => vec![t],
+            None => Vec::new(),
+        };
+        let created = SavedPlaylist {
+            id,
+            name: trimmed.to_string(),
+            tracks,
+        };
+        list.insert(0, created.clone());
+        self.write_json_unlocked(&self.playlists_path(), &list)?;
+        Ok((created, list))
+    }
+
+    pub fn toggle_track_in_playlist(
+        &self,
+        playlist_id: &str,
+        track: Track,
+    ) -> Result<(bool, Vec<SavedPlaylist>), CoreError> {
+        let _guard = self.lock.lock().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_playlists_unlocked();
+        let Some(pl) = list.iter_mut().find(|p| p.id == playlist_id) else {
+            return Err(CoreError::InvalidInput("Playlist not found".into()));
+        };
+
+        let added = if let Some(pos) = pl.tracks.iter().position(|t| t.id == track.id) {
+            pl.tracks.remove(pos);
+            false
+        } else {
+            pl.tracks.push(track);
+            true
+        };
+
+        self.write_json_unlocked(&self.playlists_path(), &list)?;
+        Ok((added, list))
+    }
+
+    pub fn remove_track_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<Vec<SavedPlaylist>, CoreError> {
+        let _guard = self.lock.lock().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_playlists_unlocked();
+        if let Some(pl) = list.iter_mut().find(|p| p.id == playlist_id) {
+            pl.tracks.retain(|t| t.id != track_id);
+            self.write_json_unlocked(&self.playlists_path(), &list)?;
+        }
+        Ok(list)
+    }
+
     pub fn list_liked(&self) -> Vec<Track> {
         let Ok(_guard) = self.lock.lock() else {
             return Vec::new();

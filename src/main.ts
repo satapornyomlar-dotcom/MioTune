@@ -4,7 +4,15 @@ import { check as checkDesktopUpdate, type Update } from "@tauri-apps/plugin-upd
 import { relaunch } from "@tauri-apps/plugin-process";
 
 type BitrateQuality = "low" | "normal";
-type ActiveView = "home" | "liked" | "results" | "upnext" | "playlists" | "artist" | "album";
+type ActiveView =
+  | "home"
+  | "liked"
+  | "results"
+  | "upnext"
+  | "playlists"
+  | "playlist"
+  | "artist"
+  | "album";
 type RepeatMode = "off" | "all" | "one";
 
 interface Track {
@@ -111,6 +119,16 @@ interface ImportedPlaylist {
   tracks: Track[];
 }
 
+interface CreatePlaylistResult {
+  created: SavedPlaylist;
+  playlists: SavedPlaylist[];
+}
+
+interface TogglePlaylistTrackResult {
+  added: boolean;
+  playlists: SavedPlaylist[];
+}
+
 interface CacheStats {
   fileCount: number;
   totalBytes: number;
@@ -138,6 +156,7 @@ interface PlayOptions {
 }
 
 const VOLUME_STORAGE_KEY = "miotune_volume_slider";
+const LAST_TRACK_STORAGE_KEY = "miotune_last_track";
 
 const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -162,9 +181,14 @@ const updateDismissBtn = document.getElementById("update-dismiss-btn") as HTMLBu
 const updateModal = document.getElementById("update-modal") as HTMLDivElement;
 const updateModalTitle = document.getElementById("update-modal-title") as HTMLHeadingElement;
 const updateModalDesc = document.getElementById("update-modal-desc") as HTMLParagraphElement;
+const updateProgressWrap = document.getElementById("update-progress-wrap") as HTMLDivElement;
+const updateProgressFill = document.getElementById("update-progress-fill") as HTMLDivElement;
+const updateProgressLabel = document.getElementById("update-progress-label") as HTMLDivElement;
 const updateModalLater = document.getElementById("update-modal-later") as HTMLButtonElement;
 const updateModalConfirm = document.getElementById("update-modal-confirm") as HTMLButtonElement;
+
 const statusBanner = document.getElementById("status-banner") as HTMLDivElement;
+const toastEl = document.getElementById("toast") as HTMLDivElement;
 const listHeading = document.getElementById("list-heading") as HTMLHeadingElement;
 const radioChipsBar = document.getElementById("radio-chips-bar") as HTMLDivElement;
 const mainViewEl = document.getElementById("main-view") as HTMLDivElement;
@@ -173,9 +197,8 @@ const likedToolbar = document.getElementById("liked-toolbar") as HTMLDivElement;
 const likedPlayAllBtn = document.getElementById("liked-play-all") as HTMLButtonElement;
 const likedShuffleAllBtn = document.getElementById("liked-shuffle-all") as HTMLButtonElement;
 
-const playlistImportBar = document.getElementById("playlist-import-bar") as HTMLDivElement;
-const playlistUrlInput = document.getElementById("playlist-url-input") as HTMLInputElement;
-const playlistImportBtn = document.getElementById("playlist-import-btn") as HTMLButtonElement;
+const playlistCreateBar = document.getElementById("playlist-create-bar") as HTMLFormElement;
+const playlistNameInput = document.getElementById("playlist-name-input") as HTMLInputElement;
 
 const bitrateLowBtn = document.getElementById("bitrate-low") as HTMLButtonElement;
 const bitrateNormalBtn = document.getElementById("bitrate-normal") as HTMLButtonElement;
@@ -198,6 +221,7 @@ const timeDisplay = document.getElementById("time-display") as HTMLSpanElement;
 const likeBtn = document.getElementById("like-btn") as HTMLButtonElement;
 const likeIcon = document.getElementById("like-icon") as unknown as SVGSVGElement;
 const likeLabel = document.getElementById("like-label") as HTMLSpanElement;
+const addPlaylistBtn = document.getElementById("add-playlist-btn") as HTMLButtonElement;
 
 const moreBtn = document.getElementById("more-btn") as HTMLButtonElement;
 const morePopover = document.getElementById("more-popover") as HTMLDivElement;
@@ -208,6 +232,19 @@ const popoverSettingsBtn = document.getElementById("popover-settings-btn") as HT
 const npThumb = document.getElementById("np-thumb") as HTMLImageElement;
 const npTitle = document.getElementById("np-title") as HTMLDivElement;
 const npArtistBtn = document.getElementById("np-artist") as HTMLButtonElement;
+
+const trackMenu = document.getElementById("track-menu") as HTMLDivElement;
+const tmPlayNext = document.getElementById("tm-play-next") as HTMLButtonElement;
+const tmAddPlaylist = document.getElementById("tm-add-playlist") as HTMLButtonElement;
+const tmToggleLike = document.getElementById("tm-toggle-like") as HTMLButtonElement;
+const tmOpenArtist = document.getElementById("tm-open-artist") as HTMLButtonElement;
+
+const playlistModal = document.getElementById("playlist-modal") as HTMLDivElement;
+const plModalClose = document.getElementById("pl-modal-close") as HTMLButtonElement;
+const plModalTrack = document.getElementById("pl-modal-track") as HTMLDivElement;
+const plModalList = document.getElementById("pl-modal-list") as HTMLDivElement;
+const plModalCreateForm = document.getElementById("pl-modal-create-form") as HTMLFormElement;
+const plModalNewName = document.getElementById("pl-modal-new-name") as HTMLInputElement;
 
 const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement;
 const settingsModal = document.getElementById("settings-modal") as HTMLDivElement;
@@ -232,6 +269,7 @@ let searchData: SearchResponse = { topArtist: null, artists: [], songs: [] };
 let activeArtistPage: ArtistPage | null = null;
 let artistShowingAllSongs = false;
 let activeAlbumPage: AlbumPage | null = null;
+let activePlaylistId: string | null = null;
 
 let upNextQueue: Track[] = [];
 let radioChips: RadioChip[] = [];
@@ -241,10 +279,15 @@ let radioSeedVideoId: string | null = null;
 let playlists: SavedPlaylist[] = [];
 let playedHistory: Track[] = [];
 let currentTrack: Track | null = null;
+let currentAudioLoaded = false;
 let isSeeking = false;
 let playRequestSeq = 0;
 let consecutiveErrors = 0;
 const recentPlayedIds: string[] = [];
+
+let trackMenuTarget: Track | null = null;
+let playlistModalTrack: Track | null = null;
+let toastTimer: number | null = null;
 
 let pendingDesktopUpdate: Update | null = null;
 let pendingReleaseUpdate: ReleaseUpdateInfo | null = null;
@@ -254,8 +297,6 @@ let activeSuggestionIdx = -1;
 let suggestTimer: number | null = null;
 let suggestSeq = 0;
 
-// Perceptual cubic-like volume curve (human hearing is logarithmic, so linear HTML5
-// volume feels way too loud at 10-30%). Persisted in localStorage across restarts.
 function sliderToGain(sliderVal: number): number {
   const clamped = Math.min(1, Math.max(0, sliderVal));
   return Math.pow(clamped, 2.5);
@@ -266,12 +307,10 @@ function loadSavedSliderVolume(): number {
     const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
     if (raw !== null) {
       const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
-        return parsed;
-      }
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) return parsed;
     }
   } catch {
-    // Ignore storage errors
+    // Ignore
   }
   return 0.45;
 }
@@ -291,9 +330,48 @@ function applySliderVolume(val: number, save = true): void {
     try {
       localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
     } catch {
-      // Non-fatal
+      // Ignore
     }
   }
+}
+
+function saveLastTrack(track: Track): void {
+  try {
+    localStorage.setItem(LAST_TRACK_STORAGE_KEY, JSON.stringify(track));
+  } catch {
+    // Ignore
+  }
+}
+
+function restoreLastTrack(): void {
+  try {
+    const raw = localStorage.getItem(LAST_TRACK_STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as Track;
+    if (!saved || !saved.id || !saved.title) return;
+    currentTrack = saved;
+    currentAudioLoaded = false;
+    npTitle.textContent = saved.title;
+    updateNowPlayingArtistBtn(saved.artist, saved.artistId);
+    if (saved.thumbnail) {
+      npThumb.src = saved.thumbnail;
+      npThumb.classList.remove("hidden");
+    }
+    timeDisplay.textContent = `0:00 / ${formatTime(saved.durationSecs)}`;
+    updateLikeButtonUi();
+  } catch {
+    // Ignore corrupt data
+  }
+}
+
+function showToast(message: string): void {
+  toastEl.textContent = message;
+  toastEl.classList.remove("hidden");
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.add("hidden");
+    toastTimer = null;
+  }, 2200);
 }
 
 function formatTime(totalSecs: number): string {
@@ -369,7 +447,6 @@ function shuffleArray<T>(arr: T[]): T[] {
   return copy;
 }
 
-// Shuffle only the top relevant tracks first so obscure deep-cuts don't hijack Up Next
 function smartShuffleTracks(tracks: Track[]): Track[] {
   const head = shuffleArray(tracks.slice(0, 15));
   const tail = shuffleArray(tracks.slice(15));
@@ -395,15 +472,21 @@ function navigateBack(): void {
 
 backBtn.addEventListener("click", navigateBack);
 
+/* ================= Quiet In-App Updater with Real-time Progress ================= */
+
 function showUpdatePopup(version: string, buttonLabel: string, notes?: string): void {
   if (dismissedUpdateVersion === version) return;
   updateModalTitle.textContent = `MioTune v${version} is ready!`;
   updateModalDesc.textContent =
     notes && notes.trim().length > 0
       ? notes.trim().slice(0, 180)
-      : "A new version of MioTune is available. Update now to get the latest fixes and features.";
+      : "A new version of MioTune is available. Update now for the latest improvements.";
+  updateProgressWrap.classList.add("hidden");
+  updateProgressFill.style.width = "0%";
+  updateProgressLabel.textContent = "0%";
   updateModalConfirm.textContent = buttonLabel;
   updateModalConfirm.disabled = false;
+  updateModalLater.disabled = false;
   updateModal.classList.remove("hidden");
 }
 
@@ -459,21 +542,52 @@ async function runUpdateCheck(manual = false): Promise<void> {
 
 async function performPendingUpdate(): Promise<void> {
   if (pendingDesktopUpdate) {
+    settingsModal.classList.add("hidden");
+    updateModal.classList.remove("hidden");
     updateActionBtn.disabled = true;
     checkUpdateBtn.disabled = true;
     updateModalConfirm.disabled = true;
+    updateModalLater.disabled = true;
     updateActionBtn.textContent = "Updating...";
     checkUpdateBtn.textContent = "Updating...";
-    updateModalConfirm.textContent = "Updating...";
-    updateStatusText.textContent = "Downloading and installing update...";
-    updateModalDesc.textContent = "Downloading and installing update... MioTune will restart automatically.";
+    updateModalConfirm.textContent = "Downloading...";
+    updateModalDesc.textContent = "Downloading update in the background...";
+    updateProgressWrap.classList.remove("hidden");
+    updateProgressFill.style.width = "0%";
+    updateProgressLabel.textContent = "Starting download...";
+
+    let totalBytes = 0;
+    let downloadedBytes = 0;
+
     try {
-      await pendingDesktopUpdate.downloadAndInstall();
+      await pendingDesktopUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          totalBytes = event.data.contentLength || 0;
+          downloadedBytes = 0;
+          updateProgressLabel.textContent =
+            totalBytes > 0 ? `0.0 MB / ${formatMb(totalBytes)} (0%)` : "Downloading...";
+        } else if (event.event === "Progress") {
+          downloadedBytes += event.data.chunkLength;
+          if (totalBytes > 0) {
+            const pct = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
+            updateProgressFill.style.width = `${pct}%`;
+            updateProgressLabel.textContent = `${formatMb(downloadedBytes)} / ${formatMb(totalBytes)} (${pct}%)`;
+          } else {
+            updateProgressLabel.textContent = `Downloaded ${formatMb(downloadedBytes)}`;
+          }
+        } else if (event.event === "Finished") {
+          updateProgressFill.style.width = "100%";
+          updateModalConfirm.textContent = "Installing...";
+          updateModalDesc.textContent = "Installing quietly... MioTune will restart automatically.";
+          updateProgressLabel.textContent = "100% — Installing...";
+        }
+      });
       await relaunch();
     } catch (err) {
       updateActionBtn.disabled = false;
       checkUpdateBtn.disabled = false;
       updateModalConfirm.disabled = false;
+      updateModalLater.disabled = false;
       updateActionBtn.textContent = "Retry Update";
       checkUpdateBtn.textContent = "Retry Update";
       updateModalConfirm.textContent = "Retry Update";
@@ -502,12 +616,202 @@ updateModalConfirm.addEventListener("click", () => void performPendingUpdate());
 updateDismissBtn.addEventListener("click", () => updateBanner.classList.add("hidden"));
 updateActionBtn.addEventListener("click", () => void performPendingUpdate());
 checkUpdateBtn.addEventListener("click", () => {
-  if (pendingDesktopUpdate || pendingReleaseUpdate) {
-    void performPendingUpdate();
-  } else {
-    void runUpdateCheck(true);
-  }
+  if (pendingDesktopUpdate || pendingReleaseUpdate) void performPendingUpdate();
+  else void runUpdateCheck(true);
 });
+
+/* ================= Add-to-Playlist Modal & Track Quick Menu ================= */
+
+function closeTrackMenu(): void {
+  trackMenu.classList.add("hidden");
+  trackMenuTarget = null;
+}
+
+function openTrackMenu(track: Track, anchor: HTMLElement): void {
+  trackMenuTarget = track;
+  tmToggleLike.textContent = isTrackLiked(track.id) ? "Remove Like" : "Like";
+  tmOpenArtist.classList.toggle("hidden", !track.artistId);
+
+  trackMenu.classList.remove("hidden");
+  const rect = anchor.getBoundingClientRect();
+  const menuWidth = 184;
+  const menuHeight = track.artistId ? 156 : 120;
+  const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
+  const top =
+    rect.bottom + menuHeight + 8 > window.innerHeight
+      ? Math.max(8, rect.top - menuHeight - 6)
+      : rect.bottom + 6;
+
+  trackMenu.style.left = `${left}px`;
+  trackMenu.style.top = `${top}px`;
+}
+
+function renderPlaylistModal(): void {
+  const track = playlistModalTrack;
+  if (!track) return;
+
+  plModalTrack.textContent = `${track.title} — ${track.artist}`;
+  plModalList.innerHTML = "";
+
+  if (playlists.length === 0) {
+    const note = document.createElement("div");
+    note.className = "modal-desc";
+    note.style.marginBottom = "4px";
+    note.textContent = "No playlists yet — name your first playlist below to create it and add this song:";
+    plModalList.appendChild(note);
+    window.setTimeout(() => plModalNewName.focus(), 40);
+    return;
+  }
+
+  for (const pl of playlists) {
+    const exists = pl.tracks.some((t) => t.id === track.id);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pl-check-row";
+    if (exists) btn.classList.add("checked");
+
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = `${pl.name} (${pl.tracks.length})`;
+    const badge = document.createElement("span");
+    badge.className = "pl-check-badge";
+    badge.textContent = exists ? "✓ Added" : "+ Add";
+
+    btn.appendChild(nameSpan);
+    btn.appendChild(badge);
+    btn.addEventListener("click", () => void handleToggleTrackInPlaylist(pl.id, pl.name, track));
+    plModalList.appendChild(btn);
+  }
+}
+
+async function openPlaylistModal(track: Track): Promise<void> {
+  playlistModalTrack = track;
+  plModalNewName.value = "";
+  if (isTauriEnv()) {
+    await refreshPlaylists();
+  }
+  renderPlaylistModal();
+  playlistModal.classList.remove("hidden");
+}
+
+function closePlaylistModal(): void {
+  playlistModal.classList.add("hidden");
+  playlistModalTrack = null;
+}
+
+async function handleCreatePlaylist(name: string, initialTrack: Track | null): Promise<void> {
+  const trimmed = name.trim();
+  if (!trimmed) return;
+
+  if (!isTauriEnv()) {
+    const created: SavedPlaylist = {
+      id: `pl_${Date.now()}`,
+      name: trimmed,
+      tracks: initialTrack ? [initialTrack] : [],
+    };
+    playlists = [created, ...playlists];
+    showToast(initialTrack ? `Created "${trimmed}" & added song` : `Created playlist "${trimmed}"`);
+    if (playlistModalTrack) renderPlaylistModal();
+    renderView();
+    return;
+  }
+
+  try {
+    const res = await invoke<CreatePlaylistResult>("create_playlist", {
+      name: trimmed,
+      initialTrack,
+    });
+    playlists = res.playlists;
+    showToast(
+      initialTrack
+        ? `Created "${res.created.name}" & added song`
+        : `Created playlist "${res.created.name}"`
+    );
+    if (playlistModalTrack) {
+      closePlaylistModal();
+    }
+    renderView();
+  } catch (err) {
+    showStatus(`Failed to create playlist: ${String(err)}`, true);
+  }
+}
+
+async function handleToggleTrackInPlaylist(
+  playlistId: string,
+  playlistName: string,
+  track: Track
+): Promise<void> {
+  if (!isTauriEnv()) {
+    const pl = playlists.find((p) => p.id === playlistId);
+    if (!pl) return;
+    const idx = pl.tracks.findIndex((t) => t.id === track.id);
+    if (idx >= 0) {
+      pl.tracks.splice(idx, 1);
+      showToast(`Removed from "${playlistName}"`);
+    } else {
+      pl.tracks.push(track);
+      showToast(`Added to "${playlistName}"`);
+    }
+    renderPlaylistModal();
+    renderView();
+    return;
+  }
+
+  try {
+    const res = await invoke<TogglePlaylistTrackResult>("toggle_track_in_playlist", {
+      playlistId,
+      track,
+    });
+    playlists = res.playlists;
+    showToast(res.added ? `Added to "${playlistName}"` : `Removed from "${playlistName}"`);
+    renderPlaylistModal();
+    if (activeView === "playlists" || activeView === "playlist") {
+      renderView();
+    }
+  } catch (err) {
+    showStatus(`Playlist update failed: ${String(err)}`, true);
+  }
+}
+
+plModalClose.addEventListener("click", closePlaylistModal);
+playlistModal.addEventListener("click", (e) => {
+  if (e.target === playlistModal) closePlaylistModal();
+});
+plModalCreateForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = plModalNewName.value;
+  plModalNewName.value = "";
+  void handleCreatePlaylist(name, playlistModalTrack);
+});
+
+tmPlayNext.addEventListener("click", () => {
+  if (trackMenuTarget) {
+    const t = trackMenuTarget;
+    upNextQueue = [t, ...upNextQueue.filter((x) => x.id !== t.id)];
+    showToast(`Will play next: ${t.title}`);
+    if (activeView === "upnext") renderView();
+  }
+  closeTrackMenu();
+});
+
+tmAddPlaylist.addEventListener("click", () => {
+  const t = trackMenuTarget;
+  closeTrackMenu();
+  if (t) void openPlaylistModal(t);
+});
+
+tmToggleLike.addEventListener("click", () => {
+  const t = trackMenuTarget;
+  closeTrackMenu();
+  if (t) void toggleLikeForTrack(t);
+});
+
+tmOpenArtist.addEventListener("click", () => {
+  const aid = trackMenuTarget?.artistId;
+  closeTrackMenu();
+  if (aid) void openArtistPage(aid);
+});
+
+/* ================= Rendering ================= */
 
 function setPlayIcon(isPlaying: boolean): void {
   playIcon.innerHTML = isPlaying
@@ -540,7 +844,11 @@ async function openAlbumPage(albumId: string): Promise<void> {
   }
 }
 
-function createTrackRow(track: Track, onClick?: () => void): HTMLDivElement {
+function createTrackRow(
+  track: Track,
+  onClick?: () => void,
+  extraRemoveAction?: () => void
+): HTMLDivElement {
   const row = document.createElement("div");
   row.className = "track-row";
   row.setAttribute("role", "button");
@@ -573,9 +881,7 @@ function createTrackRow(track: Track, onClick?: () => void): HTMLDivElement {
       if (track.artistId) void openArtistPage(track.artistId);
     });
     artistLine.appendChild(artistSpan);
-    if (track.plays) {
-      artistLine.appendChild(document.createTextNode(` • ${track.plays}`));
-    }
+    if (track.plays) artistLine.appendChild(document.createTextNode(` • ${track.plays}`));
   } else {
     artistLine.textContent = track.plays ? `${track.artist} • ${track.plays}` : track.artist;
   }
@@ -583,13 +889,42 @@ function createTrackRow(track: Track, onClick?: () => void): HTMLDivElement {
   info.appendChild(title);
   info.appendChild(artistLine);
 
-  const dur = document.createElement("span");
-  dur.className = "track-duration";
-  dur.textContent = formatTime(track.durationSecs);
-
   row.appendChild(img);
   row.appendChild(info);
-  row.appendChild(dur);
+
+  if (track.durationSecs > 0) {
+    const dur = document.createElement("span");
+    dur.className = "track-duration";
+    dur.textContent = formatTime(track.durationSecs);
+    row.appendChild(dur);
+  }
+
+  if (extraRemoveAction) {
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn-icon row-action-btn";
+    rmBtn.title = "Remove from playlist";
+    rmBtn.setAttribute("aria-label", "Remove from playlist");
+    rmBtn.textContent = "✕";
+    rmBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      extraRemoveAction();
+    });
+    row.appendChild(rmBtn);
+  } else {
+    const menuBtn = document.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.className = "btn-icon row-action-btn";
+    menuBtn.title = "Track options";
+    menuBtn.setAttribute("aria-label", "Track options");
+    menuBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>';
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTrackMenu(track, menuBtn);
+    });
+    row.appendChild(menuBtn);
+  }
 
   const activate = () => {
     if (onClick) onClick();
@@ -632,9 +967,7 @@ function renderRadioChips(): void {
       btn.classList.add("active");
     }
     btn.textContent = chip.label;
-    btn.addEventListener("click", () => {
-      void applyRadioChip(chip);
-    });
+    btn.addEventListener("click", () => void applyRadioChip(chip));
     radioChipsBar.appendChild(btn);
   }
   radioChipsBar.classList.remove("hidden");
@@ -654,9 +987,7 @@ async function applyRadioChip(chip: RadioChip): Promise<void> {
     const seen = new Set<string>(recentPlayedIds);
     if (currentTrack) seen.add(currentTrack.id);
     let fresh = radio.tracks.filter((t) => !seen.has(t.id));
-    if (fresh.length === 0) {
-      fresh = radio.tracks.filter((t) => t.id !== currentTrack?.id);
-    }
+    if (fresh.length === 0) fresh = radio.tracks.filter((t) => t.id !== currentTrack?.id);
     upNextQueue = shuffleEnabled ? smartShuffleTracks(fresh) : fresh;
     hideStatus();
     renderView();
@@ -672,18 +1003,22 @@ function renderView(): void {
   navHomeBtn.classList.toggle("active", activeView === "home");
   navLikedBtn.classList.toggle("active", activeView === "liked");
   navUpNextBtn.classList.toggle("active", activeView === "upnext");
-  navPlaylistsBtn.classList.toggle("active", activeView === "playlists");
+  navPlaylistsBtn.classList.toggle(
+    "active",
+    activeView === "playlists" || activeView === "playlist"
+  );
   navResultsBtn.classList.toggle("active", activeView === "results");
   navResultsBtn.classList.toggle(
     "hidden",
     searchData.songs.length === 0 && !searchData.topArtist && activeView !== "results"
   );
 
-  const showBack = activeView === "artist" || activeView === "album";
+  const showBack =
+    activeView === "artist" || activeView === "album" || activeView === "playlist";
   backBtn.classList.toggle("hidden", !showBack);
 
   likedToolbar.classList.toggle("hidden", activeView !== "liked" || likedTracks.length === 0);
-  playlistImportBar.classList.toggle("hidden", activeView !== "playlists");
+  playlistCreateBar.classList.toggle("hidden", activeView !== "playlists");
   renderRadioChips();
 
   mainViewEl.innerHTML = "";
@@ -765,8 +1100,7 @@ function renderView(): void {
   }
 
   if (activeView === "results") {
-    listHeading.textContent =
-      searchData.songs.length > 0 ? `Search Results` : "Search Music";
+    listHeading.textContent = searchData.songs.length > 0 ? "Search Results" : "Search Music";
 
     if (!searchData.topArtist && searchData.songs.length === 0) {
       renderEmpty("⌕", "No search results yet", "Type a song or artist in the search bar above.");
@@ -1037,8 +1371,8 @@ function renderView(): void {
     if (playlists.length === 0) {
       renderEmpty(
         "♫",
-        "No playlists saved",
-        "Paste an Unlisted or Public YouTube / YouTube Music playlist URL above to import it."
+        "No playlists yet",
+        "Type a name above to create your first playlist, or press Add on the player bar."
       );
       return;
     }
@@ -1046,6 +1380,24 @@ function renderView(): void {
     for (const pl of playlists) {
       const card = document.createElement("div");
       card.className = "playlist-card";
+      card.addEventListener("click", () => {
+        activePlaylistId = pl.id;
+        navigateTo("playlist");
+      });
+
+      const coverThumb = pl.tracks[0]?.thumbnail;
+      if (coverThumb) {
+        const img = document.createElement("img");
+        img.className = "playlist-cover";
+        img.src = coverThumb;
+        img.alt = "";
+        card.appendChild(img);
+      } else {
+        const placeholder = document.createElement("div");
+        placeholder.className = "playlist-cover";
+        placeholder.textContent = "♫";
+        card.appendChild(placeholder);
+      }
 
       const meta = document.createElement("div");
       meta.className = "playlist-card-meta";
@@ -1054,7 +1406,7 @@ function renderView(): void {
       title.textContent = pl.name;
       const sub = document.createElement("div");
       sub.className = "playlist-card-sub";
-      sub.textContent = `${pl.tracks.length} tracks`;
+      sub.textContent = `${pl.tracks.length} song${pl.tracks.length === 1 ? "" : "s"}`;
       meta.appendChild(title);
       meta.appendChild(sub);
 
@@ -1065,37 +1417,157 @@ function renderView(): void {
       playAll.type = "button";
       playAll.className = "pill-btn active";
       playAll.textContent = "Play";
-      playAll.addEventListener("click", () => {
-        if (pl.tracks.length === 0) return;
+      playAll.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (pl.tracks.length === 0) {
+          showToast("Playlist is empty");
+          return;
+        }
         const list = shuffleEnabled ? shuffleArray(pl.tracks) : pl.tracks;
         upNextQueue = list.slice(1);
-        navigateTo("upnext");
         void playTrack(list[0], { resetQueue: false });
       });
 
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "pill-btn";
-      delBtn.textContent = "Delete";
-      delBtn.addEventListener("click", async () => {
-        if (!isTauriEnv()) return;
-        try {
-          playlists = await invoke<SavedPlaylist[]>("delete_playlist", { playlistId: pl.id });
-          renderView();
-        } catch (err) {
-          showStatus(`Delete failed: ${String(err)}`, true);
-        }
-      });
-
       actions.appendChild(playAll);
-      actions.appendChild(delBtn);
-
       card.appendChild(meta);
       card.appendChild(actions);
       mainViewEl.appendChild(card);
     }
+    return;
+  }
+
+  if (activeView === "playlist") {
+    const pl = playlists.find((p) => p.id === activePlaylistId);
+    if (!pl) {
+      navigateTo("playlists", false);
+      return;
+    }
+
+    listHeading.textContent = pl.name;
+
+    const hero = document.createElement("div");
+    hero.className = "hero-banner";
+    const coverThumb = pl.tracks[0]?.thumbnail;
+    if (coverThumb) {
+      const img = document.createElement("img");
+      img.className = "hero-img";
+      img.src = coverThumb;
+      img.alt = "";
+      hero.appendChild(img);
+    } else {
+      const placeholder = document.createElement("div");
+      placeholder.className = "hero-img";
+      placeholder.textContent = "♫";
+      hero.appendChild(placeholder);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "hero-meta";
+    const title = document.createElement("div");
+    title.className = "hero-title";
+    title.textContent = pl.name;
+    const sub = document.createElement("div");
+    sub.className = "hero-sub";
+    sub.textContent = `Playlist • ${pl.tracks.length} song${pl.tracks.length === 1 ? "" : "s"}`;
+
+    const actions = document.createElement("div");
+    actions.className = "hero-actions";
+
+    const playAll = document.createElement("button");
+    playAll.type = "button";
+    playAll.className = "pill-btn active";
+    playAll.textContent = "Play All";
+    playAll.addEventListener("click", () => {
+      if (pl.tracks.length === 0) return;
+      upNextQueue = pl.tracks.slice(1);
+      void playTrack(pl.tracks[0], { resetQueue: false });
+    });
+
+    const shufBtnEl = document.createElement("button");
+    shufBtnEl.type = "button";
+    shufBtnEl.className = "pill-btn outline";
+    shufBtnEl.textContent = "Shuffle";
+    shufBtnEl.addEventListener("click", () => {
+      if (pl.tracks.length === 0) return;
+      const list = shuffleArray(pl.tracks);
+      upNextQueue = list.slice(1);
+      void playTrack(list[0], { resetQueue: false });
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "pill-btn danger";
+    delBtn.textContent = "Delete Playlist";
+    delBtn.addEventListener("click", async () => {
+      if (!isTauriEnv()) {
+        playlists = playlists.filter((p) => p.id !== pl.id);
+        showToast(`Deleted "${pl.name}"`);
+        navigateTo("playlists", false);
+        return;
+      }
+      try {
+        playlists = await invoke<SavedPlaylist[]>("delete_playlist", { playlistId: pl.id });
+        showToast(`Deleted "${pl.name}"`);
+        navigateTo("playlists", false);
+      } catch (err) {
+        showStatus(`Delete failed: ${String(err)}`, true);
+      }
+    });
+
+    actions.appendChild(playAll);
+    actions.appendChild(shufBtnEl);
+    actions.appendChild(delBtn);
+    meta.appendChild(title);
+    meta.appendChild(sub);
+    meta.appendChild(actions);
+    hero.appendChild(meta);
+    mainViewEl.appendChild(hero);
+
+    if (pl.tracks.length === 0) {
+      renderEmpty(
+        "♪",
+        "This playlist is empty",
+        "Use the Add button on the player bar or ⋮ on any track to add songs here."
+      );
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.className = "track-list";
+    pl.tracks.forEach((t, idx) => {
+      list.appendChild(
+        createTrackRow(
+          t,
+          () => {
+            upNextQueue = pl.tracks.slice(idx + 1);
+            void playTrack(t, { resetQueue: false });
+          },
+          async () => {
+            if (!isTauriEnv()) {
+              pl.tracks = pl.tracks.filter((x) => x.id !== t.id);
+              showToast("Removed from playlist");
+              renderView();
+              return;
+            }
+            try {
+              playlists = await invoke<SavedPlaylist[]>("remove_track_from_playlist", {
+                playlistId: pl.id,
+                trackId: t.id,
+              });
+              showToast("Removed from playlist");
+              renderView();
+            } catch (err) {
+              showStatus(`Remove failed: ${String(err)}`, true);
+            }
+          }
+        )
+      );
+    });
+    mainViewEl.appendChild(list);
   }
 }
+
+/* ================= Playback & Data Logic ================= */
 
 async function playArtistRadio(artist: ArtistPage, doShuffle: boolean): Promise<void> {
   const pid = doShuffle
@@ -1120,7 +1592,7 @@ async function playArtistRadio(artist: ArtistPage, doShuffle: boolean): Promise<
         return;
       }
     } catch {
-      // Fallback to artist topSongs below
+      // Fallback
     }
   }
 
@@ -1156,9 +1628,32 @@ async function refreshPlaylists(): Promise<void> {
   if (!isTauriEnv()) return;
   try {
     playlists = await invoke<SavedPlaylist[]>("list_playlists");
-    if (activeView === "playlists") renderView();
+    if (activeView === "playlists" || activeView === "playlist") renderView();
   } catch {
     // Non-fatal
+  }
+}
+
+async function toggleLikeForTrack(track: Track): Promise<void> {
+  if (!isTauriEnv()) {
+    const exists = likedTracks.some((t) => t.id === track.id);
+    likedTracks = exists
+      ? likedTracks.filter((t) => t.id !== track.id)
+      : [track, ...likedTracks];
+    updateLikeButtonUi();
+    showToast(exists ? "Removed from Liked Songs" : "Added to Liked Songs");
+    if (activeView === "liked") renderView();
+    return;
+  }
+
+  try {
+    const res = await invoke<ToggleLikeResult>("toggle_like_track", { track });
+    likedTracks = res.tracks;
+    updateLikeButtonUi();
+    showToast(res.liked ? "Added to Liked Songs" : "Removed from Liked Songs");
+    if (activeView === "liked") renderView();
+  } catch (err) {
+    showStatus(`Like failed: ${String(err)}`, true);
   }
 }
 
@@ -1213,9 +1708,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     activeRadioChipParams = null;
     radioSeedVideoId = track.id;
   }
-  if (!fromAutoplay) {
-    consecutiveErrors = 0;
-  }
+  if (!fromAutoplay) consecutiveErrors = 0;
 
   if (currentTrack && currentTrack.id !== track.id) {
     playedHistory.push(currentTrack);
@@ -1226,6 +1719,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   const reqSeq = ++playRequestSeq;
 
   currentTrack = track;
+  currentAudioLoaded = false;
   npTitle.textContent = track.title;
   updateNowPlayingArtistBtn(`Starting (${quality === "low" ? "Low" : "128k"})...`);
   if (track.thumbnail) {
@@ -1246,11 +1740,13 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
     consecutiveErrors = 0;
     const { selection, playbackUrl, cached } = payload;
-    // Preserve artistId from search/artist row if player response didn't carry a UC channelId
     if (!selection.track.artistId && track.artistId) {
       selection.track.artistId = track.artistId;
     }
     currentTrack = selection.track;
+    currentAudioLoaded = true;
+    saveLastTrack(selection.track);
+
     npTitle.textContent = selection.track.title;
     updateNowPlayingArtistBtn(selection.track.artist, selection.track.artistId);
     if (selection.track.thumbnail) {
@@ -1282,7 +1778,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
     if (fromAutoplay && consecutiveErrors < 3 && upNextQueue.length > 0) {
       consecutiveErrors += 1;
-      showStatus(`Skipped unavailable track. Playing next...`, false);
+      showToast("Skipped unavailable track");
       void playNext(true);
     }
   }
@@ -1302,8 +1798,6 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
         radioSeedVideoId = videoId;
       }
 
-      // If no chip was manually chosen and a "Popular" chip exists, use Popular tracks
-      // on initial queue build so autoplay stays on well-known, matching-genre songs!
       let tracksToUse = radio.tracks;
       if (!activeRadioChipParams && upNextQueue.length === 0) {
         const popularChip = radio.chips.find((c) => c.label.toLowerCase() === "popular");
@@ -1319,7 +1813,7 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
               activeRadioChipParams = popularChip.params;
             }
           } catch {
-            // Keep default radio tracks
+            // Keep default
           }
         }
       }
@@ -1329,9 +1823,7 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
       for (const existing of upNextQueue) seen.add(existing.id);
 
       let additions = tracksToUse.filter((t) => !seen.has(t.id));
-      if (shuffleEnabled) {
-        additions = smartShuffleTracks(additions);
-      }
+      if (shuffleEnabled) additions = smartShuffleTracks(additions);
       upNextQueue = upNextQueue.concat(additions);
       if (activeView === "upnext") renderView();
     } catch {
@@ -1350,6 +1842,11 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
 }
 
 function togglePlay(): void {
+  if (!currentAudioLoaded && currentTrack) {
+    // Resume last session track on first Play click!
+    void playTrack(currentTrack, { resetQueue: upNextQueue.length === 0 });
+    return;
+  }
   if (!audioEl.src) return;
   if (audioEl.paused) void audioEl.play();
   else audioEl.pause();
@@ -1386,9 +1883,7 @@ async function playNext(fromEnded = false): Promise<void> {
   }
 
   if (next) {
-    if (repeatMode === "all" && currentTrack) {
-      upNextQueue.push(currentTrack);
-    }
+    if (repeatMode === "all" && currentTrack) upNextQueue.push(currentTrack);
     await playTrack(next, { resetQueue: false, fromAutoplay: fromEnded });
     return;
   }
@@ -1482,6 +1977,8 @@ function goHome(): void {
   void refreshHomeFeed();
 }
 
+/* ================= Event Listeners ================= */
+
 brandBtn.addEventListener("click", goHome);
 navHomeBtn.addEventListener("click", goHome);
 navLikedBtn.addEventListener("click", () => {
@@ -1532,6 +2029,13 @@ searchForm.addEventListener("submit", (e) => {
   void handleSearch(searchInput.value);
 });
 
+playlistCreateBar.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = playlistNameInput.value;
+  playlistNameInput.value = "";
+  void handleCreatePlaylist(name, null);
+});
+
 likedPlayAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   upNextQueue = likedTracks.slice(1);
@@ -1543,24 +2047,6 @@ likedShuffleAllBtn.addEventListener("click", () => {
   const list = shuffleArray(likedTracks);
   upNextQueue = list.slice(1);
   void playTrack(list[0], { resetQueue: false });
-});
-
-playlistImportBtn.addEventListener("click", async () => {
-  const raw = playlistUrlInput.value.trim();
-  if (!raw) return;
-  if (!isTauriEnv()) {
-    showStatus("UI Preview Mode: Playlist import runs inside the Tauri app.");
-    return;
-  }
-  showStatus("Importing playlist...");
-  try {
-    const saved = await invoke<SavedPlaylist>("import_playlist", { urlOrId: raw });
-    playlistUrlInput.value = "";
-    await refreshPlaylists();
-    showStatus(`Imported "${saved.name}" (${saved.tracks.length} tracks).`);
-  } catch (err) {
-    showStatus(`Playlist import failed: ${String(err)}`, true);
-  }
 });
 
 bitrateLowBtn.addEventListener("click", () => setBitrate("low"));
@@ -1584,26 +2070,16 @@ playBtn.addEventListener("click", togglePlay);
 prevBtn.addEventListener("click", playPrev);
 nextBtn.addEventListener("click", () => void playNext(false));
 
-likeBtn.addEventListener("click", async () => {
-  if (!currentTrack) return;
-  if (!isTauriEnv()) {
-    const exists = likedTracks.some((t) => t.id === currentTrack?.id);
-    likedTracks = exists
-      ? likedTracks.filter((t) => t.id !== currentTrack?.id)
-      : [currentTrack, ...likedTracks];
-    updateLikeButtonUi();
-    if (activeView === "liked") renderView();
+likeBtn.addEventListener("click", () => {
+  if (currentTrack) void toggleLikeForTrack(currentTrack);
+});
+
+addPlaylistBtn.addEventListener("click", () => {
+  if (!currentTrack) {
+    showToast("Play a song first to add it to a playlist");
     return;
   }
-
-  try {
-    const res = await invoke<ToggleLikeResult>("toggle_like_track", { track: currentTrack });
-    likedTracks = res.tracks;
-    updateLikeButtonUi();
-    if (activeView === "liked") renderView();
-  } catch (err) {
-    showStatus(`Like failed: ${String(err)}`, true);
-  }
+  void openPlaylistModal(currentTrack);
 });
 
 muteBtn.addEventListener("click", () => {
@@ -1615,16 +2091,18 @@ muteBtn.addEventListener("click", () => {
   }
 });
 
-volumeBar.addEventListener("input", () => {
-  applySliderVolume(Number(volumeBar.value));
-});
+volumeBar.addEventListener("input", () => applySliderVolume(Number(volumeBar.value)));
 
 moreBtn.addEventListener("click", (e) => {
   e.stopPropagation();
+  closeTrackMenu();
   morePopover.classList.toggle("hidden");
 });
 
-document.addEventListener("click", () => morePopover.classList.add("hidden"));
+document.addEventListener("click", () => {
+  morePopover.classList.add("hidden");
+  closeTrackMenu();
+});
 
 popoverLikedBtn.addEventListener("click", () => {
   morePopover.classList.add("hidden");
@@ -1662,6 +2140,42 @@ seekBar.addEventListener("change", () => {
   isSeeking = false;
 });
 
+/* ================= In-App Keyboard Shortcuts (Focused Window Only) ================= */
+window.addEventListener("keydown", (e) => {
+  const target = e.target as HTMLElement | null;
+  const tag = target?.tagName || "";
+  const isTyping = tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable;
+
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+    return;
+  }
+
+  if (isTyping) return;
+
+  if (e.key === "/") {
+    e.preventDefault();
+    searchInput.focus();
+  } else if (e.code === "Space" && tag !== "BUTTON") {
+    e.preventDefault();
+    togglePlay();
+  } else if (e.key === "ArrowRight" && currentAudioLoaded && audioEl.duration) {
+    e.preventDefault();
+    audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5);
+  } else if (e.key === "ArrowLeft" && currentAudioLoaded) {
+    e.preventDefault();
+    audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
+  } else if (e.key.toLowerCase() === "m") {
+    muteBtn.click();
+  } else if (e.key === "Escape") {
+    closeTrackMenu();
+    closePlaylistModal();
+    closeSettingsModal();
+  }
+});
+
 async function openSettingsModal(): Promise<void> {
   if (!isTauriEnv()) {
     cacheStatsText.textContent = "0.0 MB / 200.0 MB (0 tracks)";
@@ -1697,7 +2211,7 @@ clearCacheBtn.addEventListener("click", async () => {
   try {
     const stats = await invoke<CacheStats>("clear_cache");
     cacheStatsText.textContent = `${formatMb(stats.totalBytes)} / ${formatMb(stats.maxBytes)} (${stats.fileCount} tracks)`;
-    showStatus("Rolling cache cleared.");
+    showToast("Rolling cache cleared");
   } catch (err) {
     showStatus(`Failed to clear cache: ${String(err)}`, true);
   }
@@ -1717,7 +2231,7 @@ modalSave.addEventListener("click", async () => {
   try {
     await invoke<string[]>("set_instances", { instances: lines });
     closeSettingsModal();
-    showStatus(`Saved ${lines.length} Piped fallback instance(s).`);
+    showToast(`Saved ${lines.length} Piped instance(s)`);
   } catch (err) {
     showStatus(`Invalid instances: ${String(err)}`, true);
   }
@@ -1747,13 +2261,13 @@ if (isTauriEnv()) {
   void refreshLiked();
   void refreshPlaylists();
   void runUpdateCheck(false);
-  // Periodically check for updates every 30 minutes while running
   window.setInterval(() => void runUpdateCheck(false), 30 * 60 * 1000);
 } else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
 
 applySliderVolume(sliderVolume, false);
+restoreLastTrack();
 updateRepeatUi();
 updateLikeButtonUi();
 renderView();
