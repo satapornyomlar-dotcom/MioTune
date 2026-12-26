@@ -1,7 +1,7 @@
-use crate::core::{BitrateQuality, CoreError};
+use crate::core::{BitrateQuality, CompositeProvider, CoreError, MusicProvider};
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -9,14 +9,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 
-/// Default rolling cache budget: 200 MB.
+/// Default rolling disk cache budget for normal tracks: 200 MB.
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 200 * 1024 * 1024;
-const INITIAL_PREBUFFER_BYTES: u64 = 256 * 1024; // 256 KB -> starts playback in ~0.3-0.5s
+/// Tracks larger than 20 MB use On-Demand Windowed Buffering to save mobile data
+/// and avoid evicting normal song caches.
+pub const LONG_TRACK_SIZE_BYTES: u64 = 20 * 1024 * 1024;
+/// Tracks longer than 15 minutes also use On-Demand Windowed Buffering.
+pub const LONG_TRACK_DURATION_SECS: i64 = 15 * 60;
+
+const INITIAL_PREBUFFER_BYTES: u64 = 256 * 1024; // 256 KB -> starts normal songs in ~0.3-0.5s
 const DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024; // 1 MB Range chunks bypass YouTube throttling
 const MAX_RANGE_SLICE_BYTES: u64 = 512 * 1024; // 512 KB per HTTP 206 response on Desktop WebView2
 const STREAM_CHUNK_BYTES: u64 = 64 * 1024; // 64 KB TCP socket write chunks for Android streaming
+
+/// Windowed On-Demand streaming constants (for long podcasts / full concerts):
+/// - 512 KB per chunk gives fast startup & instant seeks without downloading skipped regions.
+/// - Max 10 chunks in RAM (~5 MB) keeps memory tiny and avoids touching the 200 MB song cache.
+/// - Lookahead of 4 chunks (~2 MB, plus current chunk = ~2.5-3 MB ahead) saves mobile GB.
+const ON_DEMAND_CHUNK_BYTES: u64 = 512 * 1024;
+const ON_DEMAND_MAX_CHUNKS: usize = 10;
+const ON_DEMAND_LOOKAHEAD_CHUNKS: u64 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +38,7 @@ pub struct CacheResult {
     pub key: String,
     pub size_bytes: u64,
     pub was_cached: bool,
+    pub on_demand: bool,
     pub total_cache_bytes: u64,
 }
 
@@ -52,25 +67,92 @@ struct ActiveDownload {
     written_bytes: AtomicU64,
     finished: AtomicBool,
     failed: AtomicBool,
+    cancelled: AtomicBool,
     notify: Notify,
 }
 
-/// Progressive rolling disk cache:
-/// - Downloads only the first 256 KB so playback starts almost instantly like YouTube.
-/// - Continues caching the rest of the track in 1 MB chunks in the background so network
-///   usage drops to 0% during gameplay.
-/// - Supports instant forward seeking even while background caching is in progress.
-/// - Auto-evicts oldest files once total cache exceeds the configured limit (default 200 MB).
+struct WindowChunkStore {
+    chunks: HashMap<u64, Vec<u8>>,
+    lru: VecDeque<u64>,
+    in_flight: HashSet<u64>,
+}
+
+impl WindowChunkStore {
+    fn new() -> Self {
+        Self {
+            chunks: HashMap::new(),
+            lru: VecDeque::new(),
+            in_flight: HashSet::new(),
+        }
+    }
+
+    fn touch_lru(&mut self, idx: u64) {
+        if let Some(pos) = self.lru.iter().position(|&k| k == idx) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(idx);
+    }
+
+    fn insert(&mut self, idx: u64, data: Vec<u8>) {
+        self.chunks.insert(idx, data);
+        self.touch_lru(idx);
+        while self.lru.len() > ON_DEMAND_MAX_CHUNKS {
+            if let Some(oldest) = self.lru.pop_front() {
+                // Keep chunk 0 (container header / moov box) when possible so seeks stay fast
+                if oldest == 0 && self.lru.len() >= 1 {
+                    self.lru.push_back(0);
+                    if let Some(next_oldest) = self.lru.pop_front() {
+                        self.chunks.remove(&next_oldest);
+                    }
+                } else {
+                    self.chunks.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+struct OnDemandStream {
+    video_id: String,
+    quality: BitrateQuality,
+    total_size: u64,
+    mime_type: String,
+    stream_url: AsyncRwLock<String>,
+    user_agent: AsyncRwLock<Option<String>>,
+    last_refresh: AsyncMutex<Option<Instant>>,
+    cancelled: AtomicBool,
+    last_read_chunk: AtomicU64,
+    store: AsyncMutex<WindowChunkStore>,
+    chunk_notify: Notify,
+}
+
+/// Progressive rolling disk cache + Data-Saver On-Demand Windowed streaming:
+/// - Normal tracks (<= 20 MB & <= 15 min): Downloads initial 256 KB for instant playback,
+///   then finishes caching to disk in 1 MB chunks. Cancels immediately if user switches track.
+/// - Long tracks (> 20 MB or > 15 min, e.g. Podcasts & Full Concerts): Uses a ~5 MB
+///   in-memory sliding window (512 KB chunks, 2-3 MB lookahead). Supports instant seeking
+///   without downloading skipped regions, auto-refreshes expired YouTube URLs (HTTP 403),
+///   and never evicts normal songs from the 200 MB disk cache.
 pub struct RollingCache {
     dir: PathBuf,
     max_bytes: u64,
     http: Client,
+    provider: Option<Arc<CompositeProvider>>,
     mime_types: RwLock<HashMap<String, String>>,
     active: RwLock<HashMap<String, Arc<ActiveDownload>>>,
+    on_demand: RwLock<HashMap<String, Arc<OnDemandStream>>>,
 }
 
 impl RollingCache {
     pub fn new(dir: PathBuf, max_bytes: u64) -> Self {
+        Self::with_provider(dir, max_bytes, None)
+    }
+
+    pub fn with_provider(
+        dir: PathBuf,
+        max_bytes: u64,
+        provider: Option<Arc<CompositeProvider>>,
+    ) -> Self {
         let _ = fs::create_dir_all(&dir);
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -82,8 +164,10 @@ impl RollingCache {
             dir,
             max_bytes,
             http,
+            provider,
             mime_types: RwLock::new(HashMap::new()),
             active: RwLock::new(HashMap::new()),
+            on_demand: RwLock::new(HashMap::new()),
         }
     }
 
@@ -93,6 +177,11 @@ impl RollingCache {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
         format!("{}_{}", safe_id, quality.as_str())
+    }
+
+    pub fn is_long_track(duration_secs: i64, content_length: Option<u64>) -> bool {
+        duration_secs > LONG_TRACK_DURATION_SECS
+            || content_length.unwrap_or(0) > LONG_TRACK_SIZE_BYTES
     }
 
     fn audio_path(&self, key: &str) -> PathBuf {
@@ -125,8 +214,34 @@ impl RollingCache {
         "audio/mp4".to_string()
     }
 
-    /// Starts progressive caching: waits only for the first 256 KB so audio starts
-    /// immediately, then finishes caching the full song in the background.
+    /// Cancels all in-progress background downloads and on-demand streams except `keep_key`.
+    /// Prevents wasted mobile data whenever the user switches or skips tracks.
+    pub fn cancel_other_downloads(&self, keep_key: &str) {
+        if let Ok(guard) = self.active.read() {
+            for (k, dl) in guard.iter() {
+                if k != keep_key {
+                    dl.cancelled.store(true, Ordering::Release);
+                    dl.notify.notify_waiters();
+                }
+            }
+        }
+        if let Ok(mut guard) = self.on_demand.write() {
+            guard.retain(|k, stream| {
+                if k != keep_key {
+                    stream.cancelled.store(true, Ordering::Release);
+                    stream.chunk_notify.notify_waiters();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Starts playback streaming with Data-Saver awareness.
+    /// - Normal songs use disk RollingCache (200 MB budget) for 0-network replays.
+    /// - Long tracks (> 20 MB or > 15 min) use On-Demand Windowed Buffering (~5 MB RAM).
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_progressive(
         self: &Arc<Self>,
         video_id: &str,
@@ -135,9 +250,15 @@ impl RollingCache {
         mime_type: &str,
         user_agent: Option<&str>,
         content_length: Option<u64>,
+        duration_secs: i64,
+        cancel_others: bool,
     ) -> Result<CacheResult, CoreError> {
         let key = Self::make_key(video_id, quality);
         let clean_mime = self.remember_mime(&key, mime_type);
+
+        if cancel_others {
+            self.cancel_other_downloads(&key);
+        }
 
         // 1. Already completely cached on disk -> 0ms start!
         let final_path = self.audio_path(&key);
@@ -148,33 +269,61 @@ impl RollingCache {
                     key,
                     size_bytes: meta.len(),
                     was_cached: true,
+                    on_demand: false,
                     total_cache_bytes: total,
                 });
             }
         }
 
-        // 2. Already downloading in background -> return immediately!
+        // 2. Already active as an On-Demand stream -> refresh URL and reuse!
+        let existing_on_demand = self
+            .on_demand
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned());
+        if let Some(existing) = existing_on_demand {
+            if !existing.cancelled.load(Ordering::Acquire) {
+                *existing.stream_url.write().await = stream_url.to_string();
+                *existing.user_agent.write().await = user_agent.map(ToString::to_string);
+                let total = self.stats().total_bytes;
+                return Ok(CacheResult {
+                    key,
+                    size_bytes: existing.total_size,
+                    was_cached: false,
+                    on_demand: true,
+                    total_cache_bytes: total,
+                });
+            }
+        }
+
+        // 3. Already downloading sequentially in background -> return immediately!
         if let Ok(guard) = self.active.read() {
             if let Some(existing) = guard.get(&key) {
-                if !existing.failed.load(Ordering::Acquire) {
+                if !existing.failed.load(Ordering::Acquire)
+                    && !existing.cancelled.load(Ordering::Acquire)
+                {
                     let total = self.stats().total_bytes;
                     return Ok(CacheResult {
                         key,
                         size_bytes: existing.total_size,
                         was_cached: false,
+                        on_demand: false,
                         total_cache_bytes: total,
                     });
                 }
             }
         }
 
-        let _ = fs::create_dir_all(&self.dir);
-        let part_path = self.part_path(&key);
+        let is_long_hint = Self::is_long_track(duration_secs, content_length);
+        let initial_bytes_target = if is_long_hint {
+            ON_DEMAND_CHUNK_BYTES
+        } else {
+            INITIAL_PREBUFFER_BYTES
+        };
 
-        // 3. Fetch only the initial 256 KB prebuffer chunk for instant playback
         let first_end = match content_length {
-            Some(total) if total > 0 => (INITIAL_PREBUFFER_BYTES - 1).min(total - 1),
-            _ => INITIAL_PREBUFFER_BYTES - 1,
+            Some(total) if total > 0 => (initial_bytes_target - 1).min(total - 1),
+            _ => initial_bytes_target - 1,
         };
 
         let mut req = self
@@ -214,7 +363,90 @@ impl RollingCache {
         let first_len = first_bytes.len() as u64;
         let total_size = detected_total.unwrap_or(first_len);
 
-        // Write initial chunk to .part file
+        // Re-evaluate long-track status with the real total_size from Content-Range.
+        // Only use On-Demand when the upstream actually supports HTTP Range (206 Partial Content).
+        let use_on_demand = status.as_u16() == 206
+            && total_size > ON_DEMAND_CHUNK_BYTES
+            && (is_long_hint || total_size > LONG_TRACK_SIZE_BYTES);
+
+        if use_on_demand {
+            let mut chunk0 = first_bytes.to_vec();
+            let expected_chunk0_len = ON_DEMAND_CHUNK_BYTES.min(total_size) as usize;
+
+            // If we originally fetched 256 KB (normal hint) and discovered total_size > 20 MB,
+            // top up chunk 0 to 512 KB so every on-demand chunk stays aligned.
+            if chunk0.len() < expected_chunk0_len {
+                let start = chunk0.len() as u64;
+                let end = (expected_chunk0_len as u64) - 1;
+                let mut req2 = self
+                    .http
+                    .get(stream_url)
+                    .header("Range", format!("bytes={start}-{end}"));
+                if let Some(ua) = user_agent {
+                    req2 = req2.header("User-Agent", ua);
+                }
+                if let Ok(r2) = req2.send().await {
+                    if r2.status().is_success() {
+                        if let Ok(more) = r2.bytes().await {
+                            chunk0.extend_from_slice(&more);
+                        }
+                    }
+                }
+            }
+
+            let mut store = WindowChunkStore::new();
+            if chunk0.len() >= expected_chunk0_len {
+                chunk0.truncate(expected_chunk0_len);
+                store.insert(0, chunk0);
+            }
+
+            let stream = Arc::new(OnDemandStream {
+                video_id: video_id.to_string(),
+                quality,
+                total_size,
+                mime_type: clean_mime,
+                stream_url: AsyncRwLock::new(stream_url.to_string()),
+                user_agent: AsyncRwLock::new(user_agent.map(ToString::to_string)),
+                last_refresh: AsyncMutex::new(None),
+                cancelled: AtomicBool::new(false),
+                last_read_chunk: AtomicU64::new(0),
+                store: AsyncMutex::new(store),
+                chunk_notify: Notify::new(),
+            });
+
+            if let Ok(mut guard) = self.on_demand.write() {
+                // Keep only the active long track in RAM to keep memory usage <= ~5 MB
+                for (k, old) in guard.iter() {
+                    if k != &key {
+                        old.cancelled.store(true, Ordering::Release);
+                        old.chunk_notify.notify_waiters();
+                    }
+                }
+                guard.clear();
+                guard.insert(key.clone(), Arc::clone(&stream));
+            }
+
+            // Pre-fetch only chunk 1 (next 512 KB) so start is smooth without wasting data
+            let cache_ref = Arc::clone(self);
+            let stream_ref = Arc::clone(&stream);
+            tokio::spawn(async move {
+                let _ = cache_ref.ensure_on_demand_chunk(&stream_ref, 1).await;
+            });
+
+            let total_cache = self.stats().total_bytes;
+            return Ok(CacheResult {
+                key,
+                size_bytes: total_size,
+                was_cached: false,
+                on_demand: true,
+                total_cache_bytes: total_cache,
+            });
+        }
+
+        // Normal track path -> Rolling Disk Cache (unchanged 200 MB budget, now cancel-aware)
+        let _ = fs::create_dir_all(&self.dir);
+        let part_path = self.part_path(&key);
+
         let mut file = tokio::fs::File::create(&part_path)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -234,12 +466,11 @@ impl RollingCache {
                 key,
                 size_bytes: first_len,
                 was_cached: true,
+                on_demand: false,
                 total_cache_bytes: total_cache,
             });
         }
 
-        // Register active progressive download and continue in background on BOTH Windows & Android.
-        // Playback starts immediately from the initial 256 KB buffer while 1 MB chunks finish caching.
         let active = Arc::new(ActiveDownload {
             total_size,
             mime_type: clean_mime,
@@ -248,6 +479,7 @@ impl RollingCache {
             written_bytes: AtomicU64::new(first_len),
             finished: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             notify: Notify::new(),
         });
 
@@ -265,12 +497,21 @@ impl RollingCache {
             let mut ok = true;
 
             while offset < total_size {
+                if active.cancelled.load(Ordering::Acquire) {
+                    ok = false;
+                    break;
+                }
+
                 let end = (offset + DOWNLOAD_CHUNK_BYTES - 1).min(total_size - 1);
                 let mut chunk_ok = false;
                 let mut eof = false;
 
-                // Retry each 1MB chunk up to 3 times so brief Wi-Fi/mobile hiccups never stall playback
                 for attempt in 0..3 {
+                    if active.cancelled.load(Ordering::Acquire) {
+                        ok = false;
+                        break;
+                    }
+
                     let mut req = cache_ref
                         .http
                         .get(&active.stream_url)
@@ -294,8 +535,17 @@ impl RollingCache {
                         }
                     };
 
+                    if active.cancelled.load(Ordering::Acquire) {
+                        ok = false;
+                        break;
+                    }
+
                     match resp.bytes().await {
                         Ok(bytes) if !bytes.is_empty() => {
+                            if active.cancelled.load(Ordering::Acquire) {
+                                ok = false;
+                                break;
+                            }
                             if file.write_all(&bytes).await.is_err() {
                                 break;
                             }
@@ -317,7 +567,7 @@ impl RollingCache {
                 if eof {
                     break;
                 }
-                if !chunk_ok {
+                if !chunk_ok || active.cancelled.load(Ordering::Acquire) {
                     ok = false;
                     break;
                 }
@@ -325,7 +575,7 @@ impl RollingCache {
 
             drop(file);
 
-            if ok && offset > 0 {
+            if ok && offset > 0 && !active.cancelled.load(Ordering::Acquire) {
                 let mut renamed = false;
                 for _ in 0..8 {
                     if fs::rename(&bg_part, &bg_final).is_ok() {
@@ -352,7 +602,13 @@ impl RollingCache {
             active.notify.notify_waiters();
 
             if let Ok(mut guard) = cache_ref.active.write() {
-                guard.remove(&bg_key);
+                if guard
+                    .get(&bg_key)
+                    .map(|cur| Arc::ptr_eq(cur, &active))
+                    .unwrap_or(false)
+                {
+                    guard.remove(&bg_key);
+                }
             }
         });
 
@@ -361,8 +617,186 @@ impl RollingCache {
             key,
             size_bytes: total_size,
             was_cached: false,
+            on_demand: false,
             total_cache_bytes: total_cache,
         })
+    }
+
+    async fn try_refresh_stream_url(&self, stream: &OnDemandStream) -> bool {
+        let Some(provider) = &self.provider else {
+            return false;
+        };
+
+        let mut last_guard = stream.last_refresh.lock().await;
+        if let Some(prev) = *last_guard {
+            if prev.elapsed() < Duration::from_secs(8) {
+                // Another task refreshed very recently; reuse the freshly updated URL
+                return true;
+            }
+        }
+
+        match provider
+            .get_audio_stream(&stream.video_id, stream.quality)
+            .await
+        {
+            Ok(selection) => {
+                *stream.stream_url.write().await = selection.stream.url;
+                *stream.user_agent.write().await = selection.stream.user_agent;
+                *last_guard = Some(Instant::now());
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Single-flight fetch of a 512 KB chunk for an On-Demand long stream.
+    /// Automatically retries transient errors and refreshes expired YouTube URLs on 403/410.
+    async fn ensure_on_demand_chunk(
+        &self,
+        stream: &Arc<OnDemandStream>,
+        chunk_idx: u64,
+    ) -> Option<Vec<u8>> {
+        let chunk_start = chunk_idx.checked_mul(ON_DEMAND_CHUNK_BYTES)?;
+        if chunk_start >= stream.total_size || stream.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk_end = (chunk_start + ON_DEMAND_CHUNK_BYTES - 1).min(stream.total_size - 1);
+
+        // Single-flight coordination: either return cached bytes, wait for in-flight fetch,
+        // or claim responsibility for fetching this chunk.
+        let wait_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if stream.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+
+            let notified = stream.chunk_notify.notified();
+            {
+                let mut store = stream.store.lock().await;
+                if let Some(data) = store.chunks.get(&chunk_idx).cloned() {
+                    store.touch_lru(chunk_idx);
+                    return Some(data);
+                }
+                if !store.in_flight.contains(&chunk_idx) {
+                    store.in_flight.insert(chunk_idx);
+                    break;
+                }
+            }
+
+            if Instant::now() >= wait_deadline {
+                return None;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
+
+        // We own the fetch for `chunk_idx` — ensure `in_flight` is always cleared on exit.
+        let mut refreshed_once = false;
+        let mut fetched: Option<Vec<u8>> = None;
+
+        for attempt in 0..4 {
+            if stream.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+
+            let url = stream.stream_url.read().await.clone();
+            let ua = stream.user_agent.read().await.clone();
+
+            let mut req = self
+                .http
+                .get(&url)
+                .header("Range", format!("bytes={chunk_start}-{chunk_end}"));
+            if let Some(u) = ua.as_deref() {
+                req = req.header("User-Agent", u);
+            }
+
+            match req.send().await {
+                Ok(resp) if resp.status().as_u16() == 206 || (resp.status().is_success() && chunk_start == 0) => {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            let expected = (chunk_end - chunk_start + 1) as usize;
+                            let mut v = bytes.to_vec();
+                            if v.len() > expected {
+                                v.truncate(expected);
+                            }
+                            fetched = Some(v);
+                            break;
+                        }
+                    }
+                }
+                Ok(resp) if matches!(resp.status().as_u16(), 403 | 410) && !refreshed_once => {
+                    refreshed_once = true;
+                    if self.try_refresh_stream_url(stream).await {
+                        continue;
+                    }
+                    break;
+                }
+                _ => {
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+
+        {
+            let mut store = stream.store.lock().await;
+            store.in_flight.remove(&chunk_idx);
+            if let Some(ref data) = fetched {
+                store.insert(chunk_idx, data.clone());
+            }
+        }
+        stream.chunk_notify.notify_waiters();
+
+        fetched
+    }
+
+    /// Triggers a gentle bounded lookahead (at most `ON_DEMAND_LOOKAHEAD_CHUNKS` = 2 MB ahead)
+    /// when playback is advancing sequentially through a long track.
+    fn schedule_on_demand_lookahead(self: &Arc<Self>, stream: &Arc<OnDemandStream>, chunk_idx: u64) {
+        if stream.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let total_chunks = stream.total_size.div_ceil(ON_DEMAND_CHUNK_BYTES);
+        // Ignore end-of-file metadata probes (e.g. reading moov/Cues at tail of file)
+        if total_chunks > 6 && chunk_idx + 2 >= total_chunks {
+            return;
+        }
+
+        stream.last_read_chunk.store(chunk_idx, Ordering::Release);
+        let next_idx = chunk_idx + 1;
+        if next_idx >= total_chunks {
+            return;
+        }
+
+        let cache_ref = Arc::clone(self);
+        let stream_ref = Arc::clone(stream);
+        tokio::spawn(async move {
+            // Prefetch up to 2 chunks ahead sequentially within the bounded lookahead window
+            for step in 1..=2u64 {
+                if stream_ref.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let target = chunk_idx + step;
+                let anchor = stream_ref.last_read_chunk.load(Ordering::Acquire);
+                if target > anchor.saturating_add(ON_DEMAND_LOOKAHEAD_CHUNKS) {
+                    break;
+                }
+                let already_have = {
+                    let store = stream_ref.store.lock().await;
+                    store.chunks.contains_key(&target) || store.in_flight.contains(&target)
+                };
+                if already_have {
+                    continue;
+                }
+                if cache_ref
+                    .ensure_on_demand_chunk(&stream_ref, target)
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// Returns `(total_size, mime_type)` for the local HTTP streaming server (Android).
@@ -381,9 +815,20 @@ impl RollingCache {
             }
         }
 
+        if let Ok(guard) = self.on_demand.read() {
+            if let Some(stream) = guard.get(&safe_key) {
+                if stream.total_size > 0 && !stream.cancelled.load(Ordering::Acquire) {
+                    return Some((stream.total_size, stream.mime_type.clone()));
+                }
+            }
+        }
+
         if let Ok(guard) = self.active.read() {
             if let Some(active) = guard.get(&safe_key) {
-                if active.total_size > 0 && !active.failed.load(Ordering::Acquire) {
+                if active.total_size > 0
+                    && !active.failed.load(Ordering::Acquire)
+                    && !active.cancelled.load(Ordering::Acquire)
+                {
                     return Some((active.total_size, active.mime_type.clone()));
                 }
             }
@@ -399,8 +844,14 @@ impl RollingCache {
     }
 
     /// Streams the next chunk (`<= 64 KB`) at `cursor..=end` for the local HTTP
-    /// streaming server, waiting cleanly for background chunks if still downloading.
-    pub async fn read_stream_chunk(&self, raw_key: &str, cursor: u64, end: u64) -> Option<Vec<u8>> {
+    /// streaming server (Android), supporting disk cache, progressive download,
+    /// and Data-Saver On-Demand windowed streams.
+    pub async fn read_stream_chunk(
+        self: &Arc<Self>,
+        raw_key: &str,
+        cursor: u64,
+        end: u64,
+    ) -> Option<Vec<u8>> {
         let safe_key: String = raw_key
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -416,7 +867,25 @@ impl RollingCache {
             return Some(bytes);
         }
 
-        // Progressive path: currently downloading in background
+        // Data-Saver On-Demand path (long tracks / podcasts / full concerts)
+        let on_demand = self.on_demand.read().ok()?.get(&safe_key).cloned();
+        if let Some(stream) = on_demand {
+            if stream.cancelled.load(Ordering::Acquire) || cursor >= stream.total_size {
+                return None;
+            }
+            let chunk_idx = cursor / ON_DEMAND_CHUNK_BYTES;
+            let chunk_base = chunk_idx * ON_DEMAND_CHUNK_BYTES;
+            let chunk_data = self.ensure_on_demand_chunk(&stream, chunk_idx).await?;
+            let rel_start = (cursor - chunk_base) as usize;
+            if rel_start >= chunk_data.len() {
+                return None;
+            }
+            let max_rel_end = ((chunk_end - chunk_base) as usize + 1).min(chunk_data.len());
+            self.schedule_on_demand_lookahead(&stream, chunk_idx);
+            return Some(chunk_data[rel_start..max_rel_end].to_vec());
+        }
+
+        // Progressive path: currently downloading normal song in background
         let active = self.active.read().ok()?.get(&safe_key).cloned();
         let Some(active) = active else {
             return read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end);
@@ -424,6 +893,9 @@ impl RollingCache {
 
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
+            if active.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
             let notified = active.notify.notified();
             let written = active.written_bytes.load(Ordering::Acquire);
 
@@ -453,10 +925,10 @@ impl RollingCache {
         }
     }
 
-    /// Serves an HTTP byte range from either the completed cache file, the live
-    /// progressive `.part` file, or direct upstream range fetch if seeking ahead.
+    /// Serves an HTTP byte range for Desktop WebView2 (`miotune://`) from completed disk cache,
+    /// Data-Saver On-Demand window, or live progressive `.part` file.
     pub async fn read_range_async(
-        &self,
+        self: &Arc<Self>,
         raw_key: &str,
         range_header: Option<&str>,
     ) -> Option<RangeSlice> {
@@ -469,14 +941,45 @@ impl RollingCache {
         }
 
         // Fast path: fully cached on disk
-        if let Some(slice) = self.read_from_file(&self.audio_path(&safe_key), &safe_key, range_header, None) {
+        if let Some(slice) =
+            self.read_from_file(&self.audio_path(&safe_key), &safe_key, range_header, None)
+        {
             return Some(slice);
         }
 
-        // Progressive path: currently downloading in background
+        // Data-Saver On-Demand path (long tracks / podcasts / full concerts)
+        let on_demand = self.on_demand.read().ok()?.get(&safe_key).cloned();
+        if let Some(stream) = on_demand {
+            let total = stream.total_size;
+            if total == 0 || stream.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let (start, req_end, _) = compute_range(range_header, total)?;
+            let chunk_idx = start / ON_DEMAND_CHUNK_BYTES;
+            let chunk_base = chunk_idx * ON_DEMAND_CHUNK_BYTES;
+            let chunk_data = self.ensure_on_demand_chunk(&stream, chunk_idx).await?;
+            let rel_start = (start - chunk_base) as usize;
+            if rel_start >= chunk_data.len() {
+                return None;
+            }
+            let chunk_limit_abs = chunk_base + (chunk_data.len() as u64) - 1;
+            let actual_end = req_end.min(chunk_limit_abs);
+            let rel_end_excl = (actual_end - chunk_base) as usize + 1;
+            self.schedule_on_demand_lookahead(&stream, chunk_idx);
+
+            return Some(RangeSlice {
+                data: chunk_data[rel_start..rel_end_excl].to_vec(),
+                start,
+                end: actual_end,
+                total,
+                mime_type: stream.mime_type.clone(),
+                is_partial: true,
+            });
+        }
+
+        // Progressive path: currently downloading normal song in background
         let active = self.active.read().ok()?.get(&safe_key).cloned();
         let Some(active) = active else {
-            // Re-check final file in case background task finished right before lookup
             return self.read_from_file(&self.audio_path(&safe_key), &safe_key, range_header, None);
         };
 
@@ -487,9 +990,11 @@ impl RollingCache {
 
         let (start, end, is_partial) = compute_range(range_header, total)?;
 
-        // Wait cleanly for the sequential 1MB chunk downloader (finishes in ~1.2s total)
-        // instead of issuing non-sequential upstream Range jumps that YouTube 403s.
         loop {
+            if active.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+
             let notified = active.notify.notified();
             let written = active.written_bytes.load(Ordering::Acquire);
 
@@ -569,6 +1074,7 @@ impl RollingCache {
     }
 
     pub fn clear(&self) -> CacheStats {
+        self.cancel_other_downloads("");
         if let Ok(read_dir) = fs::read_dir(&self.dir) {
             for entry in read_dir.flatten() {
                 let _ = fs::remove_file(entry.path());
@@ -580,7 +1086,16 @@ impl RollingCache {
     pub fn evict_key(&self, video_id: &str, quality: BitrateQuality) {
         let key = Self::make_key(video_id, quality);
         if let Ok(mut guard) = self.active.write() {
-            guard.remove(&key);
+            if let Some(dl) = guard.remove(&key) {
+                dl.cancelled.store(true, Ordering::Release);
+                dl.notify.notify_waiters();
+            }
+        }
+        if let Ok(mut guard) = self.on_demand.write() {
+            if let Some(stream) = guard.remove(&key) {
+                stream.cancelled.store(true, Ordering::Release);
+                stream.chunk_notify.notify_waiters();
+            }
         }
         let _ = fs::remove_file(self.audio_path(&key));
         let _ = fs::remove_file(self.part_path(&key));
@@ -692,12 +1207,24 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     let first = spec.split(',').next()?.trim();
     let (start_str, end_str) = first.split_once('-')?;
 
-    let start = start_str.trim().parse::<u64>().ok()?;
+    let start_s = start_str.trim();
+    let end_s = end_str.trim();
+
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+
+    let start = start_s.parse::<u64>().ok()?;
     if start >= total {
         return None;
     }
 
-    let requested_end = if end_str.trim().is_empty() {
+    let requested_end = if end_s.is_empty() {
         (start + MAX_RANGE_SLICE_BYTES - 1).min(total - 1)
     } else {
         end_str.trim().parse::<u64>().ok()?.min(total - 1)

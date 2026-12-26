@@ -5,7 +5,7 @@ use crate::core::storage::{LocalStore, SavedPlaylist};
 use crate::core::updater::{check_github_release, ReleaseUpdateInfo};
 use crate::core::{
     AlbumPage, ArtistPage, BitrateQuality, CompositeProvider, ImportedPlaylist, MusicProvider,
-    RadioResponse, SearchResponse, StreamSelection, Track,
+    RadioResponse, SearchMode, SearchResponse, StreamSelection, Track,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 const SEARCH_CACHE_TTL_SECS: u64 = 300;
 
 struct AppState {
-    provider: CompositeProvider,
+    provider: Arc<CompositeProvider>,
     cache: Arc<RollingCache>,
     store: LocalStore,
     search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
@@ -30,6 +30,8 @@ struct PlaybackPayload {
     selection: StreamSelection,
     playback_url: String,
     cached: bool,
+    on_demand: bool,
+    effective_quality: BitrateQuality,
     cache_bytes: u64,
     total_cache_bytes: u64,
 }
@@ -87,8 +89,10 @@ fn protocol_url_for_key(key: &str, stream_port: u16) -> String {
 #[tauri::command]
 async fn search_music(
     query: String,
+    mode: Option<SearchMode>,
     state: State<'_, AppState>,
 ) -> Result<SearchResponse, String> {
+    let search_mode = mode.unwrap_or_default();
     let norm = query.trim().to_ascii_lowercase();
     if norm.is_empty() {
         return Ok(SearchResponse {
@@ -98,28 +102,44 @@ async fn search_music(
         });
     }
 
+    let cache_key = format!("{}:{}", search_mode.as_str(), norm);
+
     {
         let guard = state.search_cache.read().await;
-        if let Some((ts, cached)) = guard.get(&norm) {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
             if ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS) {
                 return Ok(cached.clone());
             }
         }
     }
 
-    let results = state
-        .provider
-        .innertube
-        .search_rich(&query)
-        .await
-        .map_err(|err| err.to_string())?;
+    let results = match search_mode {
+        SearchMode::Songs => state
+            .provider
+            .innertube
+            .search_rich(&query)
+            .await
+            .map_err(|err| err.to_string())?,
+        SearchMode::Live => state
+            .provider
+            .innertube
+            .search_live(&query)
+            .await
+            .map_err(|err| err.to_string())?,
+        SearchMode::Podcast => state
+            .provider
+            .innertube
+            .search_podcasts(&query)
+            .await
+            .map_err(|err| err.to_string())?,
+    };
 
     {
         let mut guard = state.search_cache.write().await;
         if guard.len() > 64 {
             guard.clear();
         }
-        guard.insert(norm, (Instant::now(), results.clone()));
+        guard.insert(cache_key, (Instant::now(), results.clone()));
     }
 
     Ok(results)
@@ -127,7 +147,7 @@ async fn search_music(
 
 #[tauri::command]
 async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<Track>, String> {
-    let resp = search_music(query, state).await?;
+    let resp = search_music(query, Some(SearchMode::Songs), state).await?;
     Ok(resp.songs)
 }
 
@@ -196,28 +216,85 @@ async fn get_radio_queue(
 }
 
 #[tauri::command]
+async fn get_mode_up_next(
+    video_id: String,
+    title: String,
+    artist: String,
+    mode: SearchMode,
+    state: State<'_, AppState>,
+) -> Result<Vec<Track>, String> {
+    match mode {
+        SearchMode::Live => Ok(state
+            .provider
+            .innertube
+            .get_live_up_next(&video_id, &title, &artist)
+            .await),
+        SearchMode::Podcast => Ok(state
+            .provider
+            .innertube
+            .get_podcast_up_next(&video_id, &title, &artist)
+            .await),
+        SearchMode::Songs => Ok(state.provider.innertube.fetch_related(&video_id).await),
+    }
+}
+
+#[tauri::command]
+async fn get_live_feed(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let top_artists: Vec<String> = state
+        .store
+        .get_top_tracks(6)
+        .into_iter()
+        .map(|t| t.artist)
+        .collect();
+    Ok(state.provider.innertube.get_live_feed(&top_artists).await)
+}
+
+#[tauri::command]
+async fn get_podcast_feed(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    Ok(state.provider.innertube.get_podcast_feed().await)
+}
+
+#[tauri::command]
 async fn get_audio_stream(
     video_id: String,
     quality: BitrateQuality,
+    media_type: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<PlaybackPayload, String> {
-    let selection = state
+    // Podcasts automatically use Low (~48-64k) bitrate to cut mobile data usage in half
+    let is_podcast = media_type.as_deref() == Some("podcast");
+    let effective_quality = if is_podcast {
+        BitrateQuality::Low
+    } else {
+        quality
+    };
+
+    let mut selection = state
         .provider
-        .get_audio_stream(&video_id, quality)
+        .get_audio_stream(&video_id, effective_quality)
         .await
         .map_err(|err| err.to_string())?;
 
-    let _ = state.store.record_play(selection.track.clone());
+    if selection.track.media_type.is_none() {
+        selection.track.media_type = media_type;
+    }
+
+    // Record normal songs & live tracks in play history (keep Home "Listen Again" music-focused)
+    if !is_podcast {
+        let _ = state.store.record_play(selection.track.clone());
+    }
 
     let res = state
         .cache
         .start_progressive(
             &selection.track.id,
-            quality,
+            effective_quality,
             &selection.stream.url,
             &selection.stream.mime_type,
             selection.stream.user_agent.as_deref(),
             selection.stream.content_length,
+            selection.track.duration_secs,
+            true, // Cancel previous track's background download immediately to save mobile GB
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -225,6 +302,8 @@ async fn get_audio_stream(
     Ok(PlaybackPayload {
         playback_url: protocol_url_for_key(&res.key, state.stream_port),
         cached: res.was_cached,
+        on_demand: res.on_demand,
+        effective_quality,
         cache_bytes: res.size_bytes,
         total_cache_bytes: res.total_cache_bytes,
         selection,
@@ -243,11 +322,25 @@ async fn get_related_tracks(
 async fn prefetch_track(
     video_id: String,
     quality: BitrateQuality,
+    media_type: Option<String>,
+    duration_secs: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    // Never prefetch podcasts or long tracks (> 15 min) to protect mobile data allowance
+    if media_type.as_deref() == Some("podcast")
+        || duration_secs.unwrap_or(0) > crate::core::cache::LONG_TRACK_DURATION_SECS
+    {
+        return Ok(false);
+    }
+
     let Ok(selection) = state.provider.get_audio_stream(&video_id, quality).await else {
         return Ok(false);
     };
+
+    if RollingCache::is_long_track(selection.track.duration_secs, selection.stream.content_length) {
+        return Ok(false);
+    }
+
     let ok = state
         .cache
         .start_progressive(
@@ -257,6 +350,8 @@ async fn prefetch_track(
             &selection.stream.mime_type,
             selection.stream.user_agent.as_deref(),
             selection.stream.content_length,
+            selection.track.duration_secs,
+            false,
         )
         .await
         .is_ok();
@@ -265,8 +360,23 @@ async fn prefetch_track(
 
 #[tauri::command]
 async fn get_home_feed(state: State<'_, AppState>) -> Result<HomeFeed, String> {
-    let recent = state.store.get_recent_tracks(8);
-    let top = state.store.get_top_tracks(8);
+    let is_regular_song = |t: &Track| {
+        !matches!(t.media_type.as_deref(), Some("live") | Some("podcast"))
+    };
+    let recent: Vec<Track> = state
+        .store
+        .get_recent_tracks(16)
+        .into_iter()
+        .filter(is_regular_song)
+        .take(8)
+        .collect();
+    let top: Vec<Track> = state
+        .store
+        .get_top_tracks(16)
+        .into_iter()
+        .filter(is_regular_song)
+        .take(8)
+        .collect();
 
     let trending_fut = state.provider.innertube.get_home_trending();
     let rec_fut = async {
@@ -629,7 +739,12 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("miotune-data"));
 
-            let cache = Arc::new(RollingCache::new(cache_dir, DEFAULT_CACHE_LIMIT_BYTES));
+            let provider = Arc::new(CompositeProvider::default());
+            let cache = Arc::new(RollingCache::with_provider(
+                cache_dir,
+                DEFAULT_CACHE_LIMIT_BYTES,
+                Some(Arc::clone(&provider)),
+            ));
 
             #[cfg(target_os = "android")]
             let stream_port = match std::net::TcpListener::bind("127.0.0.1:0") {
@@ -648,7 +763,7 @@ pub fn run() {
             let stream_port: u16 = 0;
 
             app.manage(AppState {
-                provider: CompositeProvider::default(),
+                provider,
                 cache,
                 store: LocalStore::new(data_dir),
                 search_cache: RwLock::new(HashMap::new()),
@@ -687,6 +802,9 @@ pub fn run() {
             get_album_page,
             get_playlist_tracks,
             get_radio_queue,
+            get_mode_up_next,
+            get_live_feed,
+            get_podcast_feed,
             get_audio_stream,
             get_related_tracks,
             prefetch_track,

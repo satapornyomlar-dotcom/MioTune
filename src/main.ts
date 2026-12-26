@@ -6,9 +6,20 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 type BitrateQuality = "low" | "normal";
+type SearchMode = "songs" | "live" | "podcast";
+type QueueSource =
+  | "songs"
+  | "live"
+  | "podcast"
+  | "playlist"
+  | "liked"
+  | "artist"
+  | "album";
 type SoundPreset = "off" | "clear" | "car" | "warm" | "custom";
 type ActiveView =
   | "home"
+  | "live"
+  | "podcast"
   | "liked"
   | "results"
   | "upnext"
@@ -26,6 +37,7 @@ interface Track {
   thumbnail: string;
   durationSecs: number;
   plays?: string;
+  mediaType?: string;
 }
 
 interface ArtistSummary {
@@ -99,6 +111,8 @@ interface PlaybackPayload {
   selection: StreamSelection;
   playbackUrl: string;
   cached: boolean;
+  onDemand: boolean;
+  effectiveQuality: BitrateQuality;
   cacheBytes: number;
   totalCacheBytes: number;
 }
@@ -156,6 +170,7 @@ interface ToggleLikeResult {
 interface PlayOptions {
   resetQueue?: boolean;
   fromAutoplay?: boolean;
+  queueSource?: QueueSource;
 }
 
 interface AudioFxState {
@@ -166,10 +181,18 @@ interface AudioFxState {
   treble: number;
 }
 
+interface ResumeEntry {
+  time: number;
+  updatedAt: number;
+}
+
 const VOLUME_STORAGE_KEY = "miotune_volume_slider";
 const LAST_TRACK_STORAGE_KEY = "miotune_last_track";
 const AUDIO_FX_STORAGE_KEY = "miotune_audio_fx_v1";
 const LITE_UI_STORAGE_KEY = "miotune_lite_ui_v1";
+const RESUME_POS_STORAGE_KEY = "miotune_resume_pos_v1";
+const LONG_RESUME_MIN_SECS = 15 * 60; // Auto-resume tracks longer than 15 minutes
+const PODCAST_UPNEXT_MAX = 8;
 
 const SOUND_PRESETS: Record<
   Exclude<SoundPreset, "custom">,
@@ -220,12 +243,14 @@ if (ANDROID_MODE) {
 const brandBtn = document.getElementById("brand-btn") as HTMLButtonElement;
 const contentEl = document.querySelector(".content") as HTMLElement;
 const searchForm = document.getElementById("search-form") as HTMLFormElement;
+const searchModeBadge = document.getElementById("search-mode-badge") as HTMLSpanElement;
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const suggestionsListEl = document.getElementById("suggestions-list") as HTMLDivElement;
 
 const navHomeBtn = document.getElementById("nav-home") as HTMLButtonElement;
+const navLiveBtn = document.getElementById("nav-live") as HTMLButtonElement;
+const navPodcastBtn = document.getElementById("nav-podcast") as HTMLButtonElement;
 const navLikedBtn = document.getElementById("nav-liked") as HTMLButtonElement;
-const navUpNextBtn = document.getElementById("nav-upnext") as HTMLButtonElement;
 const navPlaylistsBtn = document.getElementById("nav-playlists") as HTMLButtonElement;
 const navResultsBtn = document.getElementById("nav-results") as HTMLButtonElement;
 
@@ -269,8 +294,10 @@ const volIcon = document.getElementById("vol-icon") as unknown as SVGSVGElement;
 
 const shuffleBtn = document.getElementById("shuffle-btn") as HTMLButtonElement;
 const prevBtn = document.getElementById("prev-btn") as HTMLButtonElement;
+const skipBack15Btn = document.getElementById("skip-back-15-btn") as HTMLButtonElement;
 const playBtn = document.getElementById("play-btn") as HTMLButtonElement;
 const playIcon = document.getElementById("play-icon") as unknown as SVGSVGElement;
+const skipFwd15Btn = document.getElementById("skip-fwd-15-btn") as HTMLButtonElement;
 const nextBtn = document.getElementById("next-btn") as HTMLButtonElement;
 const repeatBtn = document.getElementById("repeat-btn") as HTMLButtonElement;
 const repeatIcon = document.getElementById("repeat-icon") as unknown as SVGSVGElement;
@@ -280,10 +307,12 @@ const likeBtn = document.getElementById("like-btn") as HTMLButtonElement;
 const likeIcon = document.getElementById("like-icon") as unknown as SVGSVGElement;
 const likeLabel = document.getElementById("like-label") as HTMLSpanElement;
 const addPlaylistBtn = document.getElementById("add-playlist-btn") as HTMLButtonElement;
+const upNextBtn = document.getElementById("upnext-btn") as HTMLButtonElement;
 
 const moreBtn = document.getElementById("more-btn") as HTMLButtonElement;
 const morePopover = document.getElementById("more-popover") as HTMLDivElement;
 const streamBadge = document.getElementById("stream-badge") as HTMLDivElement;
+const popoverUpNextBtn = document.getElementById("popover-upnext-btn") as HTMLButtonElement;
 const popoverLikedBtn = document.getElementById("popover-liked-btn") as HTMLButtonElement;
 const popoverSettingsBtn = document.getElementById("popover-settings-btn") as HTMLButtonElement;
 
@@ -338,12 +367,23 @@ if (ANDROID_MODE) {
 }
 
 let quality: BitrateQuality = "normal";
+let activeEffectiveQuality: BitrateQuality = "normal";
 let activeView: ActiveView = "home";
+let viewBeforeUpNext: ActiveView = "home";
+let activeSearchMode: SearchMode = "songs";
+let lastSearchMode: SearchMode = "songs";
+let queueSource: QueueSource = "songs";
 const viewHistory: ActiveView[] = [];
 let repeatMode: RepeatMode = "off";
 let shuffleEnabled = false;
 
 let homeFeed: HomeFeed = { recent: [], top: [], recommended: [], trending: [] };
+let liveFeed: Track[] = [];
+let liveFeedLoaded = false;
+let liveFeedLoading = false;
+let podcastFeed: Track[] = [];
+let podcastFeedLoaded = false;
+let podcastFeedLoading = false;
 let likedTracks: Track[] = [];
 let searchData: SearchResponse = { topArtist: null, artists: [], songs: [] };
 let activeArtistPage: ArtistPage | null = null;
@@ -364,6 +404,9 @@ let isSeeking = false;
 let playRequestSeq = 0;
 let consecutiveErrors = 0;
 let recoveredTrackId: string | null = null;
+let pendingResumeSec: number | null = null;
+let pendingResumeReqSeq = 0;
+let lastResumeSavedMs = 0;
 const recentPlayedIds: string[] = [];
 
 let trackMenuTarget: Track | null = null;
@@ -691,6 +734,105 @@ function saveLastTrack(track: Track): void {
   }
 }
 
+function loadResumeMap(): Record<string, ResumeEntry> {
+  try {
+    const raw = localStorage.getItem(RESUME_POS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ResumeEntry>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveResumeMap(map: Record<string, ResumeEntry>): void {
+  try {
+    const entries = Object.entries(map);
+    if (entries.length > 40) {
+      entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      const trimmed: Record<string, ResumeEntry> = {};
+      for (const [k, v] of entries.slice(0, 40)) trimmed[k] = v;
+      localStorage.setItem(RESUME_POS_STORAGE_KEY, JSON.stringify(trimmed));
+      return;
+    }
+    localStorage.setItem(RESUME_POS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getSavedResumeTime(trackId: string, durationSecs: number): number | null {
+  if (!trackId) return null;
+  const map = loadResumeMap();
+  const entry = map[trackId];
+  if (!entry || !Number.isFinite(entry.time) || entry.time < 10) return null;
+  if (durationSecs > 0 && entry.time >= durationSecs - 25) return null;
+  return entry.time;
+}
+
+function clearSavedResumeTime(trackId: string): void {
+  if (!trackId) return;
+  const map = loadResumeMap();
+  if (trackId in map) {
+    delete map[trackId];
+    saveResumeMap(map);
+  }
+}
+
+function maybeSaveResumePosition(force = false): void {
+  if (!currentTrack || !currentAudioLoaded) return;
+  const duration = getActiveDuration();
+  const isLong = duration >= LONG_RESUME_MIN_SECS || currentTrack.mediaType === "podcast";
+  if (!isLong || duration < 180) return;
+
+  const now = Date.now();
+  if (!force && now - lastResumeSavedMs < 4000) return;
+  lastResumeSavedMs = now;
+
+  const t = audioEl.currentTime;
+  if (!Number.isFinite(t)) return;
+
+  if (t < 10 || t >= duration - 25 || t / duration >= 0.97) {
+    clearSavedResumeTime(currentTrack.id);
+    return;
+  }
+
+  const map = loadResumeMap();
+  map[currentTrack.id] = { time: Math.floor(t), updatedAt: now };
+  saveResumeMap(map);
+}
+
+function syncSearchModeUi(): void {
+  searchModeBadge.classList.remove("mode-songs", "mode-live", "mode-podcast");
+  if (activeSearchMode === "live") {
+    searchModeBadge.textContent = "Live";
+    searchModeBadge.classList.add("mode-live");
+    searchInput.placeholder = ANDROID_MODE
+      ? "Search Live & Acoustic..."
+      : "Search Live concerts & Acoustic... (Ctrl+K)";
+  } else if (activeSearchMode === "podcast") {
+    searchModeBadge.textContent = "Podcast";
+    searchModeBadge.classList.add("mode-podcast");
+    searchInput.placeholder = ANDROID_MODE
+      ? "Search Podcasts..."
+      : "Search Podcasts & Episodes... (Ctrl+K)";
+  } else {
+    searchModeBadge.textContent = "Songs";
+    searchModeBadge.classList.add("mode-songs");
+    searchInput.placeholder = ANDROID_MODE
+      ? "Search songs, artists..."
+      : "Search songs, artists... (Ctrl+K)";
+  }
+}
+
+function syncPodcastControlsUi(): void {
+  const showSkip =
+    currentTrack?.mediaType === "podcast" ||
+    (queueSource === "podcast" && currentTrack !== null);
+  skipBack15Btn.classList.toggle("hidden", !showSkip);
+  skipFwd15Btn.classList.toggle("hidden", !showSkip);
+}
+
 function restoreLastTrack(): void {
   try {
     const raw = localStorage.getItem(LAST_TRACK_STORAGE_KEY);
@@ -712,6 +854,7 @@ function restoreLastTrack(): void {
       updateSeekFill(0, saved.durationSecs);
     }
     updateLikeButtonUi();
+    syncPodcastControlsUi();
   } catch {
     // Ignore corrupt data
   }
@@ -809,6 +952,8 @@ function smartShuffleTracks(tracks: Track[]): Track[] {
 function isTopLevelView(view: ActiveView): boolean {
   return (
     view === "home" ||
+    view === "live" ||
+    view === "podcast" ||
     view === "liked" ||
     view === "upnext" ||
     view === "playlists" ||
@@ -819,6 +964,18 @@ function isTopLevelView(view: ActiveView): boolean {
 function navigateTo(view: ActiveView, pushHistory = true): void {
   closeTrackMenu();
   morePopover.classList.add("hidden");
+  if (view === "upnext" && activeView !== "upnext") {
+    viewBeforeUpNext = activeView;
+  }
+  if (view === "live") {
+    activeSearchMode = "live";
+  } else if (view === "podcast") {
+    activeSearchMode = "podcast";
+  } else if (view === "home" || view === "liked" || view === "playlists") {
+    activeSearchMode = "songs";
+  }
+  syncSearchModeUi();
+
   if (isTopLevelView(view)) {
     viewHistory.length = 0;
   } else if (pushHistory && activeView !== view) {
@@ -1355,7 +1512,8 @@ function renderEmpty(icon: string, title: string, sub: string): void {
 
 function renderRadioChips(): void {
   radioChipsBar.innerHTML = "";
-  if (activeView !== "upnext" || radioChips.length === 0) {
+  const allowChips = queueSource === "songs" || queueSource === "artist";
+  if (activeView !== "upnext" || !allowChips || radioChips.length === 0) {
     radioChipsBar.classList.add("hidden");
     return;
   }
@@ -1396,7 +1554,12 @@ async function applyRadioChip(chip: RadioChip): Promise<void> {
     hideStatus();
     renderView();
     if (upNextQueue[0]) {
-      void invoke<boolean>("prefetch_track", { videoId: upNextQueue[0].id, quality }).catch(() => {});
+      void invoke<boolean>("prefetch_track", {
+        videoId: upNextQueue[0].id,
+        quality,
+        mediaType: upNextQueue[0].mediaType ?? null,
+        durationSecs: upNextQueue[0].durationSecs || null,
+      }).catch(() => {});
     }
   } catch (err) {
     showStatus(`Failed to update radio: ${String(err)}`, true);
@@ -1405,8 +1568,9 @@ async function applyRadioChip(chip: RadioChip): Promise<void> {
 
 function renderView(): void {
   navHomeBtn.classList.toggle("active", activeView === "home");
+  navLiveBtn.classList.toggle("active", activeView === "live");
+  navPodcastBtn.classList.toggle("active", activeView === "podcast");
   navLikedBtn.classList.toggle("active", activeView === "liked");
-  navUpNextBtn.classList.toggle("active", activeView === "upnext");
   navPlaylistsBtn.classList.toggle(
     "active",
     activeView === "playlists" || activeView === "playlist"
@@ -1416,6 +1580,8 @@ function renderView(): void {
     "hidden",
     searchData.songs.length === 0 && !searchData.topArtist && activeView !== "results"
   );
+  upNextBtn.classList.toggle("active", activeView === "upnext");
+  upNextBtn.setAttribute("aria-pressed", String(activeView === "upnext"));
 
   const showBack =
     activeView === "artist" || activeView === "album" || activeView === "playlist";
@@ -1450,7 +1616,11 @@ function renderView(): void {
       mainViewEl.appendChild(h);
       const list = document.createElement("div");
       list.className = "track-list";
-      for (const t of homeFeed.top) list.appendChild(createTrackRow(t));
+      for (const t of homeFeed.top) {
+        list.appendChild(
+          createTrackRow(t, () => void playTrack(t, { resetQueue: true, queueSource: "songs" }))
+        );
+      }
       mainViewEl.appendChild(list);
     }
 
@@ -1461,7 +1631,11 @@ function renderView(): void {
       mainViewEl.appendChild(h);
       const list = document.createElement("div");
       list.className = "track-list";
-      for (const t of homeFeed.recommended) list.appendChild(createTrackRow(t));
+      for (const t of homeFeed.recommended) {
+        list.appendChild(
+          createTrackRow(t, () => void playTrack(t, { resetQueue: true, queueSource: "songs" }))
+        );
+      }
       mainViewEl.appendChild(list);
     }
 
@@ -1472,9 +1646,105 @@ function renderView(): void {
       mainViewEl.appendChild(h);
       const list = document.createElement("div");
       list.className = "track-list";
-      for (const t of homeFeed.trending) list.appendChild(createTrackRow(t));
+      for (const t of homeFeed.trending) {
+        list.appendChild(
+          createTrackRow(t, () => void playTrack(t, { resetQueue: true, queueSource: "songs" }))
+        );
+      }
       mainViewEl.appendChild(list);
     }
+    return;
+  }
+
+  if (activeView === "live") {
+    listHeading.textContent = "Live / Acoustic";
+
+    const rowHead = document.createElement("div");
+    rowHead.className = "sub-heading-row";
+    const h = document.createElement("div");
+    h.className = "sub-heading";
+    h.textContent = "Recommended Live & Acoustic";
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "pill-btn outline";
+    refreshBtn.textContent = liveFeedLoading ? "Loading..." : "Refresh";
+    refreshBtn.disabled = liveFeedLoading;
+    refreshBtn.addEventListener("click", () => void refreshLiveFeed(true));
+    rowHead.appendChild(h);
+    rowHead.appendChild(refreshBtn);
+    mainViewEl.appendChild(rowHead);
+
+    if (liveFeedLoading && liveFeed.length === 0) {
+      renderEmpty("🎙", "Loading Live & Acoustic...", "Fetching official live sessions & concerts from YouTube Music.");
+      return;
+    }
+
+    if (liveFeed.length === 0) {
+      renderEmpty(
+        "🎙",
+        "Live & Acoustic Sessions",
+        "Use the search bar above to find official concerts, live sessions, and acoustic tracks."
+      );
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.className = "track-list";
+    for (const t of liveFeed) {
+      const liveTrack: Track = { ...t, mediaType: "live" };
+      list.appendChild(
+        createTrackRow(liveTrack, () =>
+          void playTrack(liveTrack, { resetQueue: true, queueSource: "live" })
+        )
+      );
+    }
+    mainViewEl.appendChild(list);
+    return;
+  }
+
+  if (activeView === "podcast") {
+    listHeading.textContent = "Podcast";
+
+    const rowHead = document.createElement("div");
+    rowHead.className = "sub-heading-row";
+    const h = document.createElement("div");
+    h.className = "sub-heading";
+    h.textContent = "Recommended Podcasts · Auto Low Bitrate";
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "pill-btn outline";
+    refreshBtn.textContent = podcastFeedLoading ? "Loading..." : "Refresh";
+    refreshBtn.disabled = podcastFeedLoading;
+    refreshBtn.addEventListener("click", () => void refreshPodcastFeed(true));
+    rowHead.appendChild(h);
+    rowHead.appendChild(refreshBtn);
+    mainViewEl.appendChild(rowHead);
+
+    if (podcastFeedLoading && podcastFeed.length === 0) {
+      renderEmpty("🎧", "Loading Podcasts...", "Fetching official podcast episodes from YouTube Music.");
+      return;
+    }
+
+    if (podcastFeed.length === 0) {
+      renderEmpty(
+        "🎧",
+        "Podcasts & Episodes",
+        "Use the search bar above to find podcast shows and episodes. Plays in Low bitrate + Data-Saver mode automatically."
+      );
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.className = "track-list";
+    for (const t of podcastFeed) {
+      const podTrack: Track = { ...t, mediaType: "podcast" };
+      list.appendChild(
+        createTrackRow(podTrack, () =>
+          void playTrack(podTrack, { resetQueue: true, queueSource: "podcast" })
+        )
+      );
+    }
+    mainViewEl.appendChild(list);
     return;
   }
 
@@ -1495,7 +1765,7 @@ function renderView(): void {
         createTrackRow(t, () => {
           const rest = likedTracks.slice(idx + 1);
           upNextQueue = shuffleEnabled ? shuffleArray(rest) : rest;
-          void playTrack(t, { resetQueue: false });
+          void playTrack(t, { resetQueue: false, queueSource: "liked" });
         })
       );
     });
@@ -1504,14 +1774,20 @@ function renderView(): void {
   }
 
   if (activeView === "results") {
-    listHeading.textContent = searchData.songs.length > 0 ? "Search Results" : "Search Music";
+    const modeTitle =
+      lastSearchMode === "live"
+        ? "Live / Acoustic Results"
+        : lastSearchMode === "podcast"
+        ? "Podcast Results"
+        : "Search Results";
+    listHeading.textContent = searchData.songs.length > 0 ? modeTitle : "Search Music";
 
     if (!searchData.topArtist && searchData.songs.length === 0) {
-      renderEmpty("⌕", "No search results yet", "Type a song or artist in the search bar above.");
+      renderEmpty("⌕", "No search results yet", "Type in the search bar above to search.");
       return;
     }
 
-    if (searchData.topArtist) {
+    if (searchData.topArtist && lastSearchMode === "songs") {
       const artist = searchData.topArtist;
       const h = document.createElement("div");
       h.className = "sub-heading";
@@ -1532,13 +1808,29 @@ function renderView(): void {
     if (searchData.songs.length > 0) {
       const h = document.createElement("div");
       h.className = "sub-heading";
-      h.textContent = `Songs (${searchData.songs.length})`;
+      const label =
+        lastSearchMode === "live"
+          ? "Live & Acoustic"
+          : lastSearchMode === "podcast"
+          ? "Podcast Episodes"
+          : "Songs";
+      h.textContent = `${label} (${searchData.songs.length})`;
       mainViewEl.appendChild(h);
 
       const list = document.createElement("div");
       list.className = "track-list";
       for (const t of searchData.songs) {
-        list.appendChild(createTrackRow(t, () => void playTrack(t, { resetQueue: true })));
+        const tagged: Track =
+          lastSearchMode === "live"
+            ? { ...t, mediaType: "live" }
+            : lastSearchMode === "podcast"
+            ? { ...t, mediaType: "podcast" }
+            : t;
+        list.appendChild(
+          createTrackRow(tagged, () =>
+            void playTrack(tagged, { resetQueue: true, queueSource: lastSearchMode })
+          )
+        );
       }
       mainViewEl.appendChild(list);
     }
@@ -1630,7 +1922,7 @@ function renderView(): void {
         list.appendChild(
           createTrackRow(t, () => {
             upNextQueue = artist.topSongs.slice(idx + 1);
-            void playTrack(t, { resetQueue: false });
+            void playTrack(t, { resetQueue: false, queueSource: "artist" });
           })
         );
       });
@@ -1713,7 +2005,7 @@ function renderView(): void {
     playBtnEl.addEventListener("click", () => {
       if (alb.tracks.length === 0) return;
       upNextQueue = alb.tracks.slice(1);
-      void playTrack(alb.tracks[0], { resetQueue: false });
+      void playTrack(alb.tracks[0], { resetQueue: false, queueSource: "album" });
     });
 
     const shufBtnEl = document.createElement("button");
@@ -1724,7 +2016,7 @@ function renderView(): void {
       if (alb.tracks.length === 0) return;
       const list = shuffleArray(alb.tracks);
       upNextQueue = list.slice(1);
-      void playTrack(list[0], { resetQueue: false });
+      void playTrack(list[0], { resetQueue: false, queueSource: "album" });
     });
 
     actions.appendChild(playBtnEl);
@@ -1742,7 +2034,7 @@ function renderView(): void {
       list.appendChild(
         createTrackRow(t, () => {
           upNextQueue = alb.tracks.slice(idx + 1);
-          void playTrack(t, { resetQueue: false });
+          void playTrack(t, { resetQueue: false, queueSource: "album" });
         })
       );
     });
@@ -1751,9 +2043,25 @@ function renderView(): void {
   }
 
   if (activeView === "upnext") {
-    listHeading.textContent = `Up Next (${upNextQueue.length})`;
+    const sourceLabel =
+      queueSource === "live"
+        ? " · Live / Acoustic"
+        : queueSource === "podcast"
+        ? " · Podcast"
+        : queueSource === "playlist"
+        ? " · Playlist"
+        : queueSource === "liked"
+        ? " · Liked"
+        : queueSource === "album"
+        ? " · Album"
+        : "";
+    listHeading.textContent = `Up Next${sourceLabel} (${upNextQueue.length})`;
     if (upNextQueue.length === 0) {
-      renderEmpty("≡", "Up Next is empty", "Play any song to populate Radio tracks automatically.");
+      const emptyMsg =
+        queueSource === "playlist" || queueSource === "liked"
+          ? "You've reached the end of this list."
+          : "Play any song, live session, or podcast to populate Up Next automatically.";
+      renderEmpty("≡", "Up Next is empty", emptyMsg);
       return;
     }
     const list = document.createElement("div");
@@ -1762,7 +2070,7 @@ function renderView(): void {
       list.appendChild(
         createTrackRow(t, () => {
           upNextQueue = upNextQueue.slice(idx + 1);
-          void playTrack(t, { resetQueue: false });
+          void playTrack(t, { resetQueue: false, queueSource });
         })
       );
     });
@@ -1831,7 +2139,7 @@ function renderView(): void {
         }
         const list = shuffleEnabled ? shuffleArray(pl.tracks) : pl.tracks;
         upNextQueue = list.slice(1);
-        void playTrack(list[0], { resetQueue: false });
+        void playTrack(list[0], { resetQueue: false, queueSource: "playlist" });
       });
 
       actions.appendChild(playAll);
@@ -1886,7 +2194,7 @@ function renderView(): void {
     playAll.addEventListener("click", () => {
       if (pl.tracks.length === 0) return;
       upNextQueue = pl.tracks.slice(1);
-      void playTrack(pl.tracks[0], { resetQueue: false });
+      void playTrack(pl.tracks[0], { resetQueue: false, queueSource: "playlist" });
     });
 
     const shufBtnEl = document.createElement("button");
@@ -1897,7 +2205,7 @@ function renderView(): void {
       if (pl.tracks.length === 0) return;
       const list = shuffleArray(pl.tracks);
       upNextQueue = list.slice(1);
-      void playTrack(list[0], { resetQueue: false });
+      void playTrack(list[0], { resetQueue: false, queueSource: "playlist" });
     });
 
     const delBtn = document.createElement("button");
@@ -1946,7 +2254,7 @@ function renderView(): void {
           t,
           () => {
             upNextQueue = pl.tracks.slice(idx + 1);
-            void playTrack(t, { resetQueue: false });
+            void playTrack(t, { resetQueue: false, queueSource: "playlist" });
           },
           async () => {
             if (!isTauriEnv()) {
@@ -1994,7 +2302,7 @@ async function playArtistRadio(artist: ArtistPage, doShuffle: boolean): Promise<
         const tracks = doShuffle ? smartShuffleTracks(radio.tracks) : radio.tracks;
         upNextQueue = tracks.slice(1);
         hideStatus();
-        await playTrack(tracks[0], { resetQueue: false });
+        await playTrack(tracks[0], { resetQueue: false, queueSource: "artist" });
         return;
       }
     } catch {
@@ -2005,7 +2313,7 @@ async function playArtistRadio(artist: ArtistPage, doShuffle: boolean): Promise<
   if (artist.topSongs.length > 0) {
     const tracks = doShuffle ? shuffleArray(artist.topSongs) : artist.topSongs;
     upNextQueue = tracks.slice(1);
-    void playTrack(tracks[0], { resetQueue: false });
+    void playTrack(tracks[0], { resetQueue: false, queueSource: "artist" });
   }
 }
 
@@ -2016,6 +2324,38 @@ async function refreshHomeFeed(): Promise<void> {
     if (activeView === "home") renderView();
   } catch {
     // Non-fatal
+  }
+}
+
+async function refreshLiveFeed(force = false): Promise<void> {
+  if (!isTauriEnv() || liveFeedLoading) return;
+  if (liveFeedLoaded && !force && liveFeed.length > 0) return;
+  liveFeedLoading = true;
+  if (activeView === "live") renderView();
+  try {
+    liveFeed = await invoke<Track[]>("get_live_feed");
+    liveFeedLoaded = true;
+  } catch {
+    // Non-fatal
+  } finally {
+    liveFeedLoading = false;
+    if (activeView === "live") renderView();
+  }
+}
+
+async function refreshPodcastFeed(force = false): Promise<void> {
+  if (!isTauriEnv() || podcastFeedLoading) return;
+  if (podcastFeedLoaded && !force && podcastFeed.length > 0) return;
+  podcastFeedLoading = true;
+  if (activeView === "podcast") renderView();
+  try {
+    podcastFeed = await invoke<Track[]>("get_podcast_feed");
+    podcastFeedLoaded = true;
+  } catch {
+    // Non-fatal
+  } finally {
+    podcastFeedLoading = false;
+    if (activeView === "podcast") renderView();
   }
 }
 
@@ -2072,13 +2412,20 @@ async function handleSearch(query: string): Promise<void> {
     return;
   }
 
-  showStatus(`Searching "${trimmed}"...`);
+  const mode = activeSearchMode;
+  const label =
+    mode === "live" ? "Live / Acoustic" : mode === "podcast" ? "Podcasts" : "Music";
+  showStatus(`Searching ${label}: "${trimmed}"...`);
   try {
-    const results = await invoke<SearchResponse>("search_music", { query: trimmed });
+    const results = await invoke<SearchResponse>("search_music", {
+      query: trimmed,
+      mode,
+    });
+    lastSearchMode = mode;
     searchData = results;
     navigateTo("results");
     if (!results.topArtist && results.songs.length === 0) {
-      showStatus("No songs or artists found. Try another query.");
+      showStatus(`No ${label.toLowerCase()} found. Try another query.`);
     } else {
       hideStatus();
     }
@@ -2106,7 +2453,21 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     return;
   }
 
-  const { resetQueue = false, fromAutoplay = false } = options;
+  // Persist resume timestamp of previous long track before switching
+  maybeSaveResumePosition(true);
+
+  const { resetQueue = false, fromAutoplay = false, queueSource: nextSource } = options;
+
+  if (nextSource) {
+    queueSource = nextSource;
+  } else if (resetQueue) {
+    queueSource =
+      track.mediaType === "live"
+        ? "live"
+        : track.mediaType === "podcast"
+        ? "podcast"
+        : "songs";
+  }
 
   if (resetQueue) {
     upNextQueue = [];
@@ -2129,31 +2490,57 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   audioEl.removeAttribute("src");
   audioEl.load();
 
-  currentTrack = track;
+  const resolvedMediaType =
+    track.mediaType ??
+    (queueSource === "live"
+      ? "live"
+      : queueSource === "podcast"
+      ? "podcast"
+      : undefined);
+  const activeTrack: Track = resolvedMediaType
+    ? { ...track, mediaType: resolvedMediaType }
+    : track;
+
+  currentTrack = activeTrack;
   currentAudioLoaded = false;
-  npTitle.textContent = track.title;
-  updateNowPlayingArtistBtn(`Starting (${quality === "low" ? "Low" : "128k"})...`);
-  if (track.thumbnail) {
-    npThumb.src = track.thumbnail;
+  pendingResumeSec = null;
+  pendingResumeReqSeq = reqSeq;
+
+  const expectedQuality: BitrateQuality =
+    resolvedMediaType === "podcast" ? "low" : quality;
+  activeEffectiveQuality = expectedQuality;
+
+  npTitle.textContent = activeTrack.title;
+  updateNowPlayingArtistBtn(
+    `Starting (${expectedQuality === "low" ? "Low" : "128k"})...`
+  );
+  if (activeTrack.thumbnail) {
+    npThumb.src = activeTrack.thumbnail;
     npThumb.classList.remove("hidden");
   }
   updateLikeButtonUi();
+  syncPodcastControlsUi();
   updateSeekFill(0, 1);
   if (activeView === "upnext") renderView();
   else syncPlayingRowHighlight();
 
   try {
     const payload = await invoke<PlaybackPayload>("get_audio_stream", {
-      videoId: track.id,
+      videoId: activeTrack.id,
       quality,
+      mediaType: resolvedMediaType ?? null,
     });
 
     if (reqSeq !== playRequestSeq) return;
 
     consecutiveErrors = 0;
-    const { selection, playbackUrl, cached } = payload;
-    if (!selection.track.artistId && track.artistId) {
-      selection.track.artistId = track.artistId;
+    const { selection, playbackUrl, cached, onDemand, effectiveQuality } = payload;
+    activeEffectiveQuality = effectiveQuality;
+    if (!selection.track.artistId && activeTrack.artistId) {
+      selection.track.artistId = activeTrack.artistId;
+    }
+    if (!selection.track.mediaType && resolvedMediaType) {
+      selection.track.mediaType = resolvedMediaType;
     }
     currentTrack = selection.track;
     currentAudioLoaded = true;
@@ -2166,20 +2553,36 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
       npThumb.classList.remove("hidden");
     }
     updateLikeButtonUi();
+    syncPodcastControlsUi();
 
     const codecLabel = selection.stream.codec
       ? selection.stream.codec.toUpperCase()
       : "AUDIO";
-    streamBadge.textContent = cached
-      ? `CACHED · ${codecLabel} ${selection.stream.qualityLabel}`
-      : `STREAMING → CACHE · ${codecLabel} ${selection.stream.qualityLabel}`;
-    streamBadge.classList.toggle("cached", cached);
+    if (onDemand) {
+      streamBadge.textContent = `DATA-SAVER · ${codecLabel} ${selection.stream.qualityLabel}`;
+    } else if (cached) {
+      streamBadge.textContent = `CACHED · ${codecLabel} ${selection.stream.qualityLabel}`;
+    } else {
+      streamBadge.textContent = `STREAMING → CACHE · ${codecLabel} ${selection.stream.qualityLabel}`;
+    }
+    streamBadge.classList.toggle("cached", cached || onDemand);
+
+    // Check Auto-Resume position for long tracks (> 15 min) or podcasts
+    const resumeTime =
+      selection.track.durationSecs >= LONG_RESUME_MIN_SECS ||
+      selection.track.mediaType === "podcast"
+        ? getSavedResumeTime(selection.track.id, selection.track.durationSecs)
+        : null;
+    if (resumeTime !== null) {
+      pendingResumeSec = resumeTime;
+      pendingResumeReqSeq = reqSeq;
+    }
 
     const sep = playbackUrl.includes("?") ? "&" : "?";
     if (selection.track.durationSecs > 0) {
       seekBar.max = String(selection.track.durationSecs);
-      seekBar.value = "0";
-      updateSeekFill(0, selection.track.durationSecs);
+      seekBar.value = String(resumeTime ?? 0);
+      updateSeekFill(resumeTime ?? 0, selection.track.durationSecs);
     }
     audioEl.src = `${playbackUrl}${sep}r=${reqSeq}`;
     audioEl.load();
@@ -2194,7 +2597,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     if (activeView === "upnext") renderView();
     else syncPlayingRowHighlight();
 
-    void populateUpNextAndPrefetch(selection.track.id);
+    void populateUpNextAndPrefetch(selection.track);
   } catch (err) {
     if (reqSeq !== playRequestSeq) return;
     updateNowPlayingArtistBtn("Playback failed");
@@ -2209,7 +2612,105 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   }
 }
 
-async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
+async function populateUpNextAndPrefetch(track: Track): Promise<void> {
+  const videoId = track.id;
+
+  // Playlist / Liked / Album queues stay strictly faithful to their list (no radio injection!)
+  if (
+    queueSource === "playlist" ||
+    queueSource === "liked" ||
+    queueSource === "album"
+  ) {
+    const nextTrack = upNextQueue[0];
+    if (
+      nextTrack &&
+      nextTrack.mediaType !== "podcast" &&
+      (nextTrack.durationSecs <= 0 || nextTrack.durationSecs <= LONG_RESUME_MIN_SECS)
+    ) {
+      try {
+        await invoke<boolean>("prefetch_track", {
+          videoId: nextTrack.id,
+          quality,
+          mediaType: nextTrack.mediaType ?? null,
+          durationSecs: nextTrack.durationSecs || null,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+    return;
+  }
+
+  if (queueSource === "podcast") {
+    if (upNextQueue.length < 3) {
+      try {
+        const items = await invoke<Track[]>("get_mode_up_next", {
+          videoId,
+          title: track.title,
+          artist: track.artist,
+          mode: "podcast",
+        });
+        const seen = new Set<string>(recentPlayedIds);
+        seen.add(videoId);
+        for (const existing of upNextQueue) seen.add(existing.id);
+
+        const additions = items
+          .filter((t) => !seen.has(t.id))
+          .map((t) => ({ ...t, mediaType: "podcast" }));
+        upNextQueue = upNextQueue.concat(additions).slice(0, PODCAST_UPNEXT_MAX);
+        if (activeView === "upnext") renderView();
+      } catch {
+        // Non-fatal
+      }
+    }
+    // Never prefetch podcasts in background to save mobile GB
+    return;
+  }
+
+  if (queueSource === "live") {
+    if (upNextQueue.length < 5) {
+      try {
+        const items = await invoke<Track[]>("get_mode_up_next", {
+          videoId,
+          title: track.title,
+          artist: track.artist,
+          mode: "live",
+        });
+        const seen = new Set<string>(recentPlayedIds);
+        seen.add(videoId);
+        for (const existing of upNextQueue) seen.add(existing.id);
+
+        let additions: Track[] = items
+          .filter((t) => !seen.has(t.id))
+          .map((t) => ({ ...t, mediaType: "live" }));
+        if (shuffleEnabled) additions = smartShuffleTracks(additions);
+        upNextQueue = upNextQueue.concat(additions);
+        if (activeView === "upnext") renderView();
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const nextTrack = upNextQueue[0];
+    if (
+      nextTrack &&
+      (nextTrack.durationSecs <= 0 || nextTrack.durationSecs <= LONG_RESUME_MIN_SECS)
+    ) {
+      try {
+        await invoke<boolean>("prefetch_track", {
+          videoId: nextTrack.id,
+          quality,
+          mediaType: "live",
+          durationSecs: nextTrack.durationSecs || null,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+    return;
+  }
+
+  // Default Songs / Artist radio queue
   if (upNextQueue.length < 6) {
     try {
       const radio = await invoke<RadioResponse>("get_radio_queue", {
@@ -2257,9 +2758,18 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
   }
 
   const nextTrack = upNextQueue[0];
-  if (nextTrack) {
+  if (
+    nextTrack &&
+    nextTrack.mediaType !== "podcast" &&
+    (nextTrack.durationSecs <= 0 || nextTrack.durationSecs <= LONG_RESUME_MIN_SECS)
+  ) {
     try {
-      await invoke<boolean>("prefetch_track", { videoId: nextTrack.id, quality });
+      await invoke<boolean>("prefetch_track", {
+        videoId: nextTrack.id,
+        quality,
+        mediaType: nextTrack.mediaType ?? null,
+        durationSecs: nextTrack.durationSecs || null,
+      });
     } catch {
       // Non-fatal
     }
@@ -2279,6 +2789,9 @@ function togglePlay(): void {
 }
 
 async function playNext(fromEnded = false): Promise<void> {
+  if (fromEnded && currentTrack) {
+    clearSavedResumeTime(currentTrack.id);
+  }
   if (fromEnded && repeatMode === "one" && currentTrack) {
     audioEl.currentTime = 0;
     void audioEl.play();
@@ -2287,21 +2800,48 @@ async function playNext(fromEnded = false): Promise<void> {
 
   let next = upNextQueue.shift();
 
-  if (!next && currentTrack && isTauriEnv()) {
+  const fixedListQueue =
+    queueSource === "playlist" ||
+    queueSource === "liked" ||
+    queueSource === "album";
+
+  if (!next && !fixedListQueue && currentTrack && isTauriEnv()) {
     try {
-      const radio = await invoke<RadioResponse>("get_radio_queue", {
-        videoId: currentTrack.id,
-        playlistId: null,
-        chipParams: activeRadioChipParams,
-      });
-      const seen = new Set<string>(recentPlayedIds);
-      seen.add(currentTrack.id);
-      const fresh = radio.tracks.filter((t) => !seen.has(t.id));
-      const pool = fresh.length > 0 ? fresh : radio.tracks.filter((t) => t.id !== currentTrack?.id);
-      if (pool.length > 0) {
-        const ordered = shuffleEnabled ? smartShuffleTracks(pool) : pool;
-        next = ordered[0];
-        upNextQueue = ordered.slice(1);
+      if (queueSource === "live" || queueSource === "podcast") {
+        const items = await invoke<Track[]>("get_mode_up_next", {
+          videoId: currentTrack.id,
+          title: currentTrack.title,
+          artist: currentTrack.artist,
+          mode: queueSource,
+        });
+        const seen = new Set<string>(recentPlayedIds);
+        seen.add(currentTrack.id);
+        const fresh = items.filter((t) => !seen.has(t.id));
+        const pool = fresh.length > 0 ? fresh : items.filter((t) => t.id !== currentTrack?.id);
+        if (pool.length > 0) {
+          const ordered =
+            queueSource === "live" && shuffleEnabled ? smartShuffleTracks(pool) : pool;
+          next = { ...ordered[0], mediaType: queueSource };
+          upNextQueue = ordered
+            .slice(1)
+            .map((t) => ({ ...t, mediaType: queueSource }))
+            .slice(0, queueSource === "podcast" ? PODCAST_UPNEXT_MAX : 20);
+        }
+      } else {
+        const radio = await invoke<RadioResponse>("get_radio_queue", {
+          videoId: currentTrack.id,
+          playlistId: null,
+          chipParams: activeRadioChipParams,
+        });
+        const seen = new Set<string>(recentPlayedIds);
+        seen.add(currentTrack.id);
+        const fresh = radio.tracks.filter((t) => !seen.has(t.id));
+        const pool = fresh.length > 0 ? fresh : radio.tracks.filter((t) => t.id !== currentTrack?.id);
+        if (pool.length > 0) {
+          const ordered = shuffleEnabled ? smartShuffleTracks(pool) : pool;
+          next = ordered[0];
+          upNextQueue = ordered.slice(1);
+        }
       }
     } catch {
       // Non-fatal
@@ -2310,13 +2850,13 @@ async function playNext(fromEnded = false): Promise<void> {
 
   if (next) {
     if (repeatMode === "all" && currentTrack) upNextQueue.push(currentTrack);
-    await playTrack(next, { resetQueue: false, fromAutoplay: fromEnded });
+    await playTrack(next, { resetQueue: false, fromAutoplay: fromEnded, queueSource });
     return;
   }
 
   if (repeatMode === "all" && playedHistory.length > 0) {
     const first = playedHistory.shift();
-    if (first) await playTrack(first, { resetQueue: false, fromAutoplay: fromEnded });
+    if (first) await playTrack(first, { resetQueue: false, fromAutoplay: fromEnded, queueSource });
   }
 }
 
@@ -2326,7 +2866,7 @@ function playPrev(): void {
     return;
   }
   const prev = playedHistory.pop();
-  if (prev) void playTrack(prev, { resetQueue: false });
+  if (prev) void playTrack(prev, { resetQueue: false, queueSource });
 }
 
 function adjustVolume(delta: number): void {
@@ -2408,16 +2948,52 @@ function goHome(): void {
 
 brandBtn.addEventListener("click", goHome);
 navHomeBtn.addEventListener("click", goHome);
+navLiveBtn.addEventListener("click", () => {
+  navigateTo("live");
+  void refreshLiveFeed(false);
+});
+navPodcastBtn.addEventListener("click", () => {
+  navigateTo("podcast");
+  void refreshPodcastFeed(false);
+});
 navLikedBtn.addEventListener("click", () => {
   navigateTo("liked");
   void refreshLiked();
 });
-navUpNextBtn.addEventListener("click", () => navigateTo("upnext"));
 navPlaylistsBtn.addEventListener("click", () => {
   navigateTo("playlists");
   void refreshPlaylists();
 });
 navResultsBtn.addEventListener("click", () => navigateTo("results"));
+
+function toggleUpNextView(): void {
+  if (activeView === "upnext") {
+    navigateTo(viewBeforeUpNext || "home", false);
+  } else {
+    navigateTo("upnext");
+  }
+}
+
+upNextBtn.addEventListener("click", toggleUpNextView);
+popoverUpNextBtn.addEventListener("click", () => {
+  morePopover.classList.add("hidden");
+  navigateTo("upnext");
+});
+
+skipBack15Btn.addEventListener("click", () => {
+  if (!currentAudioLoaded) return;
+  audioEl.currentTime = Math.max(0, audioEl.currentTime - 15);
+  maybeSaveResumePosition(true);
+});
+
+skipFwd15Btn.addEventListener("click", () => {
+  if (!currentAudioLoaded) return;
+  const dur = getActiveDuration();
+  if (dur > 0) {
+    audioEl.currentTime = Math.min(dur, audioEl.currentTime + 15);
+    maybeSaveResumePosition(true);
+  }
+});
 
 searchInput.addEventListener("input", () => {
   if (suggestTimer !== null) window.clearTimeout(suggestTimer);
@@ -2467,14 +3043,14 @@ playlistCreateBar.addEventListener("submit", (e) => {
 likedPlayAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   upNextQueue = likedTracks.slice(1);
-  void playTrack(likedTracks[0], { resetQueue: false });
+  void playTrack(likedTracks[0], { resetQueue: false, queueSource: "liked" });
 });
 
 likedShuffleAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   const list = shuffleArray(likedTracks);
   upNextQueue = list.slice(1);
-  void playTrack(list[0], { resetQueue: false });
+  void playTrack(list[0], { resetQueue: false, queueSource: "liked" });
 });
 
 bitrateLowBtn.addEventListener("click", () => setBitrate("low"));
@@ -2576,6 +3152,27 @@ popoverSettingsBtn.addEventListener("click", () => {
   void openSettingsModal();
 });
 
+function tryApplyPendingResume(finalAttempt: boolean): void {
+  if (pendingResumeSec === null || pendingResumeReqSeq !== playRequestSeq) return;
+  const target = pendingResumeSec;
+  const dur = getActiveDuration();
+  if (target <= 0 || (dur > 0 && target >= dur - 20)) {
+    pendingResumeSec = null;
+    return;
+  }
+  try {
+    audioEl.currentTime = target;
+    if (Math.abs(audioEl.currentTime - target) < 3 || finalAttempt) {
+      pendingResumeSec = null;
+      showToast(`Resumed at ${formatTime(target)}`);
+    }
+  } catch {
+    if (finalAttempt) pendingResumeSec = null;
+  }
+}
+
+audioEl.addEventListener("loadedmetadata", () => tryApplyPendingResume(false));
+audioEl.addEventListener("canplay", () => tryApplyPendingResume(true));
 audioEl.addEventListener("play", () => {
   setPlayIcon(true);
   if (isAudioFxActive(audioFx)) {
@@ -2584,7 +3181,10 @@ audioEl.addEventListener("play", () => {
     resumeAudioCtxIfNeeded();
   }
 });
-audioEl.addEventListener("pause", () => setPlayIcon(false));
+audioEl.addEventListener("pause", () => {
+  setPlayIcon(false);
+  maybeSaveResumePosition(true);
+});
 audioEl.addEventListener("ended", () => void playNext(true));
 audioEl.addEventListener("error", () => {
   if (!currentAudioLoaded || !currentTrack || !isTauriEnv()) return;
@@ -2592,11 +3192,14 @@ audioEl.addEventListener("error", () => {
   if (recoveredTrackId === failedTrack.id) return;
   recoveredTrackId = failedTrack.id;
   showToast("Stream stalled — retrying automatically...");
-  void invoke("invalidate_cached_track", { videoId: failedTrack.id, quality })
+  void invoke("invalidate_cached_track", {
+    videoId: failedTrack.id,
+    quality: activeEffectiveQuality,
+  })
     .catch(() => {})
     .finally(() => {
       if (currentTrack && currentTrack.id === failedTrack.id) {
-        void playTrack(failedTrack, { resetQueue: false });
+        void playTrack(failedTrack, { resetQueue: false, queueSource });
       }
     });
 });
@@ -2633,6 +3236,7 @@ audioEl.addEventListener("timeupdate", () => {
     updateSeekFill(audioEl.currentTime, duration);
   }
   timeDisplay.textContent = `${formatTime(audioEl.currentTime)} / ${formatTime(duration)}`;
+  maybeSaveResumePosition(false);
 });
 
 // Desktop hover preview tooltip along seek bar (YouTube Music style)
@@ -2918,6 +3522,10 @@ if (isTauriEnv()) {
         navigateBack();
         return;
       }
+      if (activeView === "upnext") {
+        navigateTo(viewBeforeUpNext || "home", false);
+        return;
+      }
       if (activeView !== "home") {
         goHome();
         return;
@@ -2930,11 +3538,14 @@ if (isTauriEnv()) {
     window.addEventListener("focus", () => void runUpdateCheck(false));
   }
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      maybeSaveResumePosition(true);
+    } else {
       if (!audioEl.paused) resumeAudioCtxIfNeeded();
       if (!ANDROID_MODE) void runUpdateCheck(false);
     }
   });
+  window.addEventListener("beforeunload", () => maybeSaveResumePosition(true));
 } else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
@@ -2943,6 +3554,8 @@ applyLiteUi(liteUiEnabled, false);
 applyAudioFx(false, false);
 applySliderVolume(sliderVolume, false);
 restoreLastTrack();
+syncSearchModeUi();
+syncPodcastControlsUi();
 updateRepeatUi();
 updateLikeButtonUi();
 renderView();

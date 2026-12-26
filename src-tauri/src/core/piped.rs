@@ -165,6 +165,7 @@ impl MusicProvider for PipedClient {
             thumbnail: resp.thumbnail_url.unwrap_or_default(),
             duration_secs: resp.duration.unwrap_or(0),
             plays: None,
+            media_type: None,
         };
 
         let related = resp
@@ -255,6 +256,7 @@ impl PipedSearchItem {
             thumbnail: self.thumbnail,
             duration_secs: self.duration.unwrap_or(0).max(0),
             plays: None,
+            media_type: None,
         })
     }
 }

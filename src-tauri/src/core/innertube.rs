@@ -470,6 +470,552 @@ impl InnerTubeClient {
         tracks
     }
 
+    /// Official YouTube Music search restricted to Live / Acoustic / Concert videos.
+    pub async fn search_live(&self, query: &str) -> Result<SearchResponse, CoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchResponse {
+                top_artist: None,
+                artists: Vec::new(),
+                songs: Vec::new(),
+            });
+        }
+
+        let has_live_hint = is_live_acoustic_text(trimmed);
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+
+        if has_live_hint {
+            if let Ok(items) = self.search_ytm_videos(trimmed, 30).await {
+                for mut t in items {
+                    if seen.insert(t.id.clone()) {
+                        t.media_type = Some("live".to_string());
+                        candidates.push(t);
+                    }
+                }
+            }
+        } else {
+            let live_query = format!("{trimmed} live acoustic");
+            let (live_res, raw_res) = tokio::join!(
+                self.search_ytm_videos(&live_query, 24),
+                self.search_ytm_videos(trimmed, 18),
+            );
+            for list in [live_res.unwrap_or_default(), raw_res.unwrap_or_default()] {
+                for mut t in list {
+                    if seen.insert(t.id.clone()) {
+                        t.media_type = Some("live".to_string());
+                        candidates.push(t);
+                    }
+                }
+            }
+        }
+
+        // Prioritize genuine Live / Concert / Acoustic / Session recordings on top
+        let mut scored: Vec<(i32, usize, Track)> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, t)| (live_acoustic_score(&t.title, &t.artist), idx, t))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let strong_count = scored.iter().filter(|(s, _, _)| *s > 0).count();
+        let songs: Vec<Track> = if strong_count >= 6 {
+            scored
+                .into_iter()
+                .filter(|(s, _, _)| *s > 0)
+                .map(|(_, _, t)| t)
+                .take(25)
+                .collect()
+        } else {
+            scored.into_iter().map(|(_, _, t)| t).take(25).collect()
+        };
+
+        Ok(SearchResponse {
+            top_artist: None,
+            artists: Vec::new(),
+            songs,
+        })
+    }
+
+    /// Official YouTube Music search restricted to Podcasts / Episodes.
+    pub async fn search_podcasts(&self, query: &str) -> Result<SearchResponse, CoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchResponse {
+                top_artist: None,
+                artists: Vec::new(),
+                songs: Vec::new(),
+            });
+        }
+
+        let (ep_res, show_res) = tokio::join!(
+            self.search_ytm_episodes(trimmed, 25),
+            self.search_ytm_podcast_shows(trimmed, 4),
+        );
+
+        let mut episodes = Vec::new();
+        let mut seen = HashSet::new();
+
+        for mut t in ep_res.unwrap_or_default() {
+            if seen.insert(t.id.clone()) {
+                t.media_type = Some("podcast".to_string());
+                episodes.push(t);
+            }
+        }
+
+        // If the query matches a podcast show name (e.g. "The Standard", "The Ghost Radio")
+        // and direct episode results are sparse, browse the top matching YTM show(s).
+        if episodes.len() < 8 {
+            let show_ids = show_res.unwrap_or_default();
+            for (show_id, show_name) in show_ids.into_iter().take(2) {
+                if let Ok(show_eps) = self.browse_ytm_podcast_show(&show_id, &show_name, 15).await {
+                    for mut t in show_eps {
+                        if seen.insert(t.id.clone()) {
+                            t.media_type = Some("podcast".to_string());
+                            episodes.push(t);
+                            if episodes.len() >= 25 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if episodes.len() >= 25 {
+                    break;
+                }
+            }
+        }
+
+        // Official YTM fallback: unfiltered YTM search with "podcast" hint if still sparse
+        if episodes.len() < 5 {
+            let q = if trimmed.to_ascii_lowercase().contains("podcast") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed} podcast")
+            };
+            let body = json!({
+                "context": Self::ytm_context(),
+                "query": q
+            });
+            if let Ok(val) = self
+                .post_json(YTM_API_BASE, "search", body, WEB_UA, None, true)
+                .await
+            {
+                let mut extra = Vec::new();
+                let mut extra_seen = HashSet::new();
+                collect_ytm_podcast_episodes(&val, &mut extra, &mut extra_seen, 20);
+                for mut t in extra {
+                    if (t.duration_secs >= 480 || is_podcast_text(&t.title, &t.artist))
+                        && seen.insert(t.id.clone())
+                    {
+                        t.media_type = Some("podcast".to_string());
+                        episodes.push(t);
+                        if episodes.len() >= 25 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(SearchResponse {
+            top_artist: None,
+            artists: Vec::new(),
+            songs: episodes,
+        })
+    }
+
+    /// Dedicated recommendation feed for the Live / Acoustic tab (Official YTM Videos only).
+    pub async fn get_live_feed(&self, top_artists: &[String]) -> Vec<Track> {
+        let mut queries: Vec<String> = Vec::new();
+        for artist in top_artists.iter().take(2) {
+            let clean = artist.trim();
+            if !clean.is_empty() && clean != "Unknown Artist" {
+                queries.push(format!("{clean} live acoustic"));
+            }
+        }
+        queries.push("live session acoustic concert".to_string());
+        queries.push("บันทึกการแสดงสด acoustic live".to_string());
+        queries.truncate(3);
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+
+        let q0 = queries.first().cloned().unwrap_or_default();
+        let q1 = queries.get(1).cloned().unwrap_or_default();
+        let q2 = queries.get(2).cloned().unwrap_or_default();
+
+        let f0 = async {
+            if q0.is_empty() {
+                Vec::new()
+            } else {
+                self.search_ytm_videos(&q0, 14).await.unwrap_or_default()
+            }
+        };
+        let f1 = async {
+            if q1.is_empty() {
+                Vec::new()
+            } else {
+                self.search_ytm_videos(&q1, 14).await.unwrap_or_default()
+            }
+        };
+        let f2 = async {
+            if q2.is_empty() {
+                Vec::new()
+            } else {
+                self.search_ytm_videos(&q2, 14).await.unwrap_or_default()
+            }
+        };
+
+        let (r0, r1, r2) = tokio::join!(f0, f1, f2);
+        let mut pool = Vec::new();
+        for list in [r0, r1, r2] {
+            for mut t in list {
+                if seen.insert(t.id.clone()) {
+                    t.media_type = Some("live".to_string());
+                    pool.push(t);
+                }
+            }
+        }
+
+        let mut scored: Vec<(i32, usize, Track)> = pool
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (live_acoustic_score(&t.title, &t.artist), i, t))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let strong = scored.iter().filter(|(s, _, _)| *s > 0).count();
+        for (score, _, t) in scored {
+            if strong >= 8 && score <= 0 {
+                continue;
+            }
+            tracks.push(t);
+            if tracks.len() >= 20 {
+                break;
+            }
+        }
+        tracks
+    }
+
+    /// Dedicated recommendation feed for the Podcast tab (Official YTM Podcasts only).
+    pub async fn get_podcast_feed(&self) -> Vec<Track> {
+        let mut episodes = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Official YouTube Music Podcasts browse hub (region-aware gl=TH)
+        let body = json!({
+            "context": Self::ytm_context(),
+            "browseId": "FEmusic_podcasts"
+        });
+        if let Ok(val) = self
+            .post_json(YTM_API_BASE, "browse", body, WEB_UA, None, true)
+            .await
+        {
+            collect_ytm_podcast_episodes(&val, &mut episodes, &mut seen, 20);
+
+            if episodes.len() < 10 {
+                let mut shows = Vec::new();
+                let mut seen_shows = HashSet::new();
+                collect_ytm_podcast_shows(&val, &mut shows, &mut seen_shows, 3);
+                for (show_id, show_name) in shows {
+                    if let Ok(show_eps) = self.browse_ytm_podcast_show(&show_id, &show_name, 8).await {
+                        for t in show_eps {
+                            if seen.insert(t.id.clone()) {
+                                episodes.push(t);
+                                if episodes.len() >= 20 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if episodes.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Supplement via YTM Episodes search if the browse page returned few direct episodes
+        if episodes.len() < 10 {
+            if let Ok(extra) = self.search_ytm_episodes("podcast thailand", 16).await {
+                for t in extra {
+                    if seen.insert(t.id.clone()) {
+                        episodes.push(t);
+                        if episodes.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for t in &mut episodes {
+            t.media_type = Some("podcast".to_string());
+        }
+        episodes
+    }
+
+    /// Up Next queue strictly filtered to Live / Acoustic videos.
+    pub async fn get_live_up_next(&self, video_id: &str, title: &str, artist: &str) -> Vec<Track> {
+        let radio_fut = self.get_radio(Some(video_id), None, None);
+        let search_q = if !artist.trim().is_empty() && artist != "Unknown Artist" {
+            format!("{} live acoustic", artist.trim())
+        } else {
+            format!("{} live acoustic", title.trim())
+        };
+        let search_fut = self.search_ytm_videos(&search_q, 20);
+
+        let (radio, search_res) = tokio::join!(radio_fut, search_fut);
+
+        let mut seen = HashSet::new();
+        seen.insert(video_id.to_string());
+
+        let mut candidates = Vec::new();
+        for mut t in radio.tracks {
+            if seen.insert(t.id.clone()) {
+                t.media_type = Some("live".to_string());
+                candidates.push(t);
+            }
+        }
+        for mut t in search_res.unwrap_or_default() {
+            if seen.insert(t.id.clone()) {
+                t.media_type = Some("live".to_string());
+                candidates.push(t);
+            }
+        }
+
+        let mut scored: Vec<(i32, usize, Track)> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (live_acoustic_score(&t.title, &t.artist), i, t))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let strong = scored.iter().filter(|(s, _, _)| *s > 0).count();
+        if strong >= 5 {
+            scored
+                .into_iter()
+                .filter(|(s, _, _)| *s > 0)
+                .map(|(_, _, t)| t)
+                .take(18)
+                .collect()
+        } else {
+            scored.into_iter().map(|(_, _, t)| t).take(15).collect()
+        }
+    }
+
+    /// Smart Podcast Up Next queue (capped at 8 items):
+    /// 1. Detects multi-part / episodic numbering (Part 1 -> Part 2, EP.12 -> EP.13, ตอนที่ 1 -> 2)
+    ///    and promotes the immediate next part (N+1) from the same creator to #1.
+    /// 2. Prioritizes other episodes from the same podcast channel/show.
+    /// 3. Falls back to related podcast episodes from YTM without mixing short music tracks.
+    pub async fn get_podcast_up_next(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+    ) -> Vec<Track> {
+        let parsed_ep = parse_episode_number(title);
+        let clean_artist = artist.trim();
+        let has_artist = !clean_artist.is_empty() && clean_artist != "Unknown Artist";
+
+        let next_ep_query = match (&parsed_ep, has_artist) {
+            (Some((base, num)), true) if !base.is_empty() => {
+                format!("{clean_artist} {base} {}", num + 1)
+            }
+            (Some((base, num)), false) if !base.is_empty() => format!("{base} {}", num + 1),
+            (_, true) => clean_artist.to_string(),
+            _ => title.trim().to_string(),
+        };
+
+        let radio_fut = self.get_radio(Some(video_id), None, None);
+        let ep_search_fut = self.search_ytm_episodes(&next_ep_query, 15);
+        let channel_search_fut = async {
+            if has_artist && parsed_ep.is_some() {
+                self.search_ytm_episodes(clean_artist, 12)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let (radio, ep_search, channel_eps) =
+            tokio::join!(radio_fut, ep_search_fut, channel_search_fut);
+
+        let mut seen = HashSet::new();
+        seen.insert(video_id.to_string());
+
+        let mut candidates = Vec::new();
+        for list in [
+            ep_search.unwrap_or_default(),
+            channel_eps,
+            radio.tracks,
+        ] {
+            for mut t in list {
+                if seen.insert(t.id.clone()) {
+                    t.media_type = Some("podcast".to_string());
+                    candidates.push(t);
+                }
+            }
+        }
+
+        let norm_artist = normalize_compare_text(clean_artist);
+        let current_base = parsed_ep
+            .as_ref()
+            .map(|(b, _)| normalize_compare_text(b))
+            .unwrap_or_default();
+
+        let mut ranked: Vec<(i32, usize, Track)> = candidates
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                let mut score: i32 = 0;
+                let cand_artist = normalize_compare_text(&t.artist);
+                let same_artist = !norm_artist.is_empty()
+                    && !cand_artist.is_empty()
+                    && (cand_artist == norm_artist
+                        || cand_artist.contains(&norm_artist)
+                        || norm_artist.contains(&cand_artist));
+
+                if same_artist {
+                    score += 40;
+                }
+
+                // Filter out short unrelated music songs from radio fallback
+                if !same_artist && t.duration_secs > 0 && t.duration_secs < 420 && !is_podcast_text(&t.title, &t.artist) {
+                    return None;
+                }
+
+                if let (Some((_, cur_num)), Some((cand_base_raw, cand_num))) =
+                    (&parsed_ep, parse_episode_number(&t.title))
+                {
+                    let cand_base = normalize_compare_text(&cand_base_raw);
+                    let series_match = !current_base.is_empty()
+                        && !cand_base.is_empty()
+                        && (cand_base == current_base
+                            || cand_base.contains(&current_base)
+                            || current_base.contains(&cand_base)
+                            || token_overlap_ratio(&current_base, &cand_base) >= 0.45);
+
+                    if same_artist || series_match {
+                        let diff = cand_num - cur_num;
+                        if diff == 1 {
+                            // Immediate next part (Part 1 -> Part 2 / EP.N -> EP.N+1)!
+                            score += if series_match { 250 } else { 150 };
+                        } else if diff == 2 {
+                            score += if series_match { 140 } else { 85 };
+                        } else if diff > 2 && diff <= 5 {
+                            score += if series_match { 90 - diff * 5 } else { 50 };
+                        } else if diff < 0 {
+                            // Penalize previous episodes so we never go backwards (EP.10 -> EP.9)
+                            score -= 60;
+                        }
+                    }
+                } else if !current_base.is_empty() {
+                    let cand_title_norm = normalize_compare_text(&t.title);
+                    if token_overlap_ratio(&current_base, &cand_title_norm) >= 0.5 {
+                        score += 35;
+                    }
+                }
+
+                if is_podcast_text(&t.title, &t.artist) || t.duration_secs >= 600 {
+                    score += 10;
+                }
+
+                Some((score, idx, t))
+            })
+            .collect();
+
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.into_iter().map(|(_, _, t)| t).take(8).collect()
+    }
+
+    async fn search_ytm_videos(&self, query: &str, limit: usize) -> Result<Vec<Track>, CoreError> {
+        let body = json!({
+            "context": Self::ytm_context(),
+            "query": query,
+            // Official YouTube Music "Videos" filter
+            "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
+        });
+        let val = self
+            .post_json(YTM_API_BASE, "search", body, WEB_UA, None, true)
+            .await?;
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        collect_ytm_songs(&val, &mut tracks, &mut seen, limit);
+        if tracks.len() < limit {
+            collect_ytm_two_row_videos(&val, &mut tracks, &mut seen, limit);
+        }
+        Ok(tracks)
+    }
+
+    async fn search_ytm_episodes(&self, query: &str, limit: usize) -> Result<Vec<Track>, CoreError> {
+        let body = json!({
+            "context": Self::ytm_context(),
+            "query": query,
+            // Official YouTube Music "Episodes" filter
+            "params": "EgWKAQJIAWoKEAkQBRAKEAMQBA%3D%3D"
+        });
+        let val = self
+            .post_json(YTM_API_BASE, "search", body, WEB_UA, None, true)
+            .await?;
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        collect_ytm_podcast_episodes(&val, &mut tracks, &mut seen, limit);
+        Ok(tracks)
+    }
+
+    async fn search_ytm_podcast_shows(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        let body = json!({
+            "context": Self::ytm_context(),
+            "query": query,
+            // Official YouTube Music "Podcasts" (Shows) filter
+            "params": "EgWKAQJQAWoKEAkQBRAKEAMQBA%3D%3D"
+        });
+        let val = self
+            .post_json(YTM_API_BASE, "search", body, WEB_UA, None, true)
+            .await?;
+
+        let mut shows = Vec::new();
+        let mut seen = HashSet::new();
+        collect_ytm_podcast_shows(&val, &mut shows, &mut seen, limit);
+        Ok(shows)
+    }
+
+    async fn browse_ytm_podcast_show(
+        &self,
+        browse_id: &str,
+        default_show_name: &str,
+        limit: usize,
+    ) -> Result<Vec<Track>, CoreError> {
+        let body = json!({
+            "context": Self::ytm_context(),
+            "browseId": browse_id
+        });
+        let val = self
+            .post_json(YTM_API_BASE, "browse", body, WEB_UA, None, true)
+            .await?;
+
+        let mut episodes = Vec::new();
+        let mut seen = HashSet::new();
+        collect_ytm_podcast_episodes(&val, &mut episodes, &mut seen, limit);
+        for ep in &mut episodes {
+            if (ep.artist.is_empty() || ep.artist == "Unknown Artist") && !default_show_name.is_empty()
+            {
+                ep.artist = default_show_name.to_string();
+            }
+            ep.media_type = Some("podcast".to_string());
+        }
+        Ok(episodes)
+    }
+
     async fn search_ytm_songs(&self, query: &str) -> Result<Vec<Track>, CoreError> {
         let body = json!({
             "context": Self::ytm_context(),
@@ -636,6 +1182,7 @@ impl MusicProvider for InnerTubeClient {
             thumbnail,
             duration_secs,
             plays: None,
+            media_type: None,
         };
 
         Ok(StreamSelection {
@@ -1162,6 +1709,7 @@ fn collect_album_tracks(
                             },
                             duration_secs,
                             plays,
+                            media_type: None,
                         });
                     }
                 }
@@ -1396,6 +1944,7 @@ fn parse_ytm_song_renderer(r: &Value) -> Option<Track> {
         thumbnail,
         duration_secs,
         plays,
+        media_type: None,
     })
 }
 
@@ -1482,6 +2031,7 @@ fn parse_ytm_radio_renderer(r: &Value) -> Option<Track> {
         thumbnail,
         duration_secs,
         plays: None,
+        media_type: None,
     })
 }
 
@@ -1569,7 +2119,550 @@ fn parse_video_renderer(v: &Value) -> Option<Track> {
         thumbnail,
         duration_secs,
         plays: None,
+        media_type: None,
     })
+}
+
+fn collect_ytm_podcast_episodes(
+    val: &Value,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("musicMultiRowListItemRenderer") {
+                if let Some(track) = parse_ytm_multi_row_renderer(renderer) {
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(renderer) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(mut track) = parse_ytm_song_renderer(renderer) {
+                    track.media_type = Some("podcast".to_string());
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(renderer) = map.get("musicTwoRowItemRenderer") {
+                if let Some(mut track) = parse_ytm_two_row_video_renderer(renderer) {
+                    track.media_type = Some("podcast".to_string());
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_podcast_episodes(child, out, seen, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_podcast_episodes(child, out, seen, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_ytm_two_row_videos(
+    val: &Value,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("musicTwoRowItemRenderer") {
+                if let Some(track) = parse_ytm_two_row_video_renderer(renderer) {
+                    if seen.insert(track.id.clone()) {
+                        out.push(track);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_two_row_videos(child, out, seen, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_two_row_videos(child, out, seen, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_ytm_podcast_shows(
+    val: &Value,
+    out: &mut Vec<(String, String)>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(row) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(bid) = row
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                {
+                    if (bid.starts_with("MPSP") || bid.starts_with("VLPL"))
+                        && seen.insert(bid.to_string())
+                    {
+                        let title = row
+                            .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text")
+                            .and_then(|v| extract_text(Some(v)))
+                            .unwrap_or_default();
+                        out.push((bid.to_string(), title));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(item) = map.get("musicTwoRowItemRenderer") {
+                if let Some(bid) = item
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                {
+                    if (bid.starts_with("MPSP") || bid.starts_with("VLPL"))
+                        && seen.insert(bid.to_string())
+                    {
+                        let title = extract_text(item.get("title")).unwrap_or_default();
+                        out.push((bid.to_string(), title));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_podcast_shows(child, out, seen, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_ytm_podcast_shows(child, out, seen, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_first_watch_video_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(we) = map.get("watchEndpoint") {
+                if let Some(vid) = we.get("videoId").and_then(Value::as_str) {
+                    let clean = vid.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_first_watch_video_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_first_watch_video_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parses YouTube Music Podcast Episode items (`musicMultiRowListItemRenderer`).
+fn parse_ytm_multi_row_renderer(r: &Value) -> Option<Track> {
+    let id = r
+        .pointer("/onTap/watchEndpoint/videoId")
+        .or_else(|| {
+            r.pointer(
+                "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+            )
+        })
+        .or_else(|| r.pointer("/title/runs/0/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| find_first_watch_video_id(r))?;
+
+    let title = extract_text(r.get("title"))?;
+    if title.is_empty() {
+        return None;
+    }
+
+    let mut artist = extract_text(r.get("secondTitle"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Podcast".to_string());
+    let artist_id = extract_artist_id_from_runs(r.get("secondTitle"))
+        .or_else(|| extract_artist_id_from_runs(r.get("subtitle")));
+
+    let mut duration_secs: i64 = 0;
+    let mut plays: Option<String> = None;
+
+    if let Some(sub) = extract_text(r.get("subtitle")) {
+        for part in sub.split(" • ").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(d) = parse_duration_str(part) {
+                duration_secs = d;
+            } else if artist == "Podcast"
+                && !part.chars().any(|c| c.is_ascii_digit())
+                && part.len() >= 2
+            {
+                artist = part.to_string();
+            } else if plays.is_none() && part.len() <= 24 {
+                plays = Some(part.to_string());
+            }
+        }
+    }
+
+    if duration_secs == 0 {
+        if let Some(pb) = r
+            .pointer("/playbackProgress/musicPlaybackProgressRenderer/durationText")
+            .and_then(|v| extract_text(Some(v)))
+        {
+            if let Some(d) = parse_duration_str(&pb) {
+                duration_secs = d;
+            }
+        }
+    }
+
+    let thumbnail = r
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+    Some(Track {
+        id,
+        title,
+        artist,
+        artist_id,
+        thumbnail,
+        duration_secs,
+        plays,
+        media_type: Some("podcast".to_string()),
+    })
+}
+
+fn parse_ytm_two_row_video_renderer(r: &Value) -> Option<Track> {
+    let id = r
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+        .or_else(|| {
+            r.pointer(
+                "/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+            )
+        })
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let title = extract_text(r.get("title"))?;
+    if title.is_empty() {
+        return None;
+    }
+
+    let mut artist = "Unknown Artist".to_string();
+    let artist_id = extract_artist_id_from_runs(r.get("subtitle"));
+    let mut duration_secs: i64 = 0;
+
+    if let Some(sub) = extract_text(r.get("subtitle")) {
+        for (i, part) in sub
+            .split(" • ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            if let Some(d) = parse_duration_str(part) {
+                duration_secs = d;
+            } else if i == 0 && !part.eq_ignore_ascii_case("episode") {
+                artist = part.to_string();
+            } else if artist == "Unknown Artist" && !part.eq_ignore_ascii_case("episode") {
+                artist = part.to_string();
+            }
+        }
+    }
+
+    let thumbnail = r
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+    Some(Track {
+        id,
+        title,
+        artist,
+        artist_id,
+        thumbnail,
+        duration_secs,
+        plays: None,
+        media_type: None,
+    })
+}
+
+fn is_live_acoustic_text(text: &str) -> bool {
+    live_acoustic_score(text, "") > 0
+}
+
+fn live_acoustic_score(title: &str, artist: &str) -> i32 {
+    let t = title.to_ascii_lowercase();
+    let a = artist.to_ascii_lowercase();
+    let mut score = 0;
+
+    let strong_keywords = [
+        "live session",
+        "live performance",
+        "live version",
+        "live concert",
+        "live at ",
+        "live from ",
+        "live in ",
+        "(live)",
+        "[live]",
+        "| live",
+        "- live",
+        "acoustic",
+        "unplugged",
+        "the first take",
+        "tiny desk",
+        "mtv unplugged",
+        "studio live",
+        "concert",
+        "แสดงสด",
+        "บันทึกการแสดงสด",
+        "อะคูสติก",
+        "ร้องสด",
+        "เล่นสด",
+        "คอนเสิร์ต",
+    ];
+    for kw in strong_keywords {
+        if t.contains(kw) {
+            score += 3;
+        }
+    }
+
+    // Standalone "live" token check (avoids false positives like "alive", "deliver", "olive")
+    let has_standalone_live = t
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == "live" || tok == "sessions" || tok == "session");
+    if has_standalone_live {
+        score += 2;
+    }
+
+    if a.contains("first take") || a.contains("tiny desk") || a.contains("live session") {
+        score += 2;
+    }
+
+    // Slightly demote studio official music videos if no explicit live/acoustic marker
+    if score == 0 && (t.contains("official music video") || t.contains("official mv") || t.contains("lyric video")) {
+        score -= 2;
+    }
+
+    score
+}
+
+fn is_podcast_text(title: &str, artist: &str) -> bool {
+    let combined = format!("{} {}", title.to_ascii_lowercase(), artist.to_ascii_lowercase());
+    let hints = [
+        "podcast",
+        "พอดแคสต์",
+        "ep.",
+        "ep ",
+        "episode",
+        "ตอนที่",
+        "เล่าเรื่อง",
+        "เรื่องเล่า",
+        "the ghost",
+        "the standard",
+        "the secret sauce",
+        "mission to the moon",
+        "talk",
+    ];
+    hints.iter().any(|h| combined.contains(h))
+}
+
+/// Extracts `(series_base_title, episode_or_part_number)` from titles such as:
+/// "ชื่อเรื่อง Part 1", "EP.12 ...", "ตอนที่ 2 ...", "1/3 ...", "#4 ...".
+fn parse_episode_number(title: &str) -> Option<(String, i32)> {
+    let lower = title.to_ascii_lowercase();
+
+    // 1. Check Thai markers first (char-safe)
+    for marker in ["ตอนที่", "พาร์ทที่", "พาร์ท", "ตอน"] {
+        if let Some(pos) = title.find(marker) {
+            let after = &title[pos + marker.len()..];
+            if let Some((num, consumed)) = parse_leading_number(after) {
+                let before = title[..pos].trim();
+                let tail = after[consumed..].trim();
+                let base = if !before.is_empty() {
+                    before.to_string()
+                } else {
+                    tail.to_string()
+                };
+                return Some((clean_episode_base(&base), num));
+            }
+        }
+    }
+
+    // 2. Check English markers: part / pt / ep / episode / #
+    let bytes = lower.as_bytes();
+    let markers = ["episode", "part", "ep", "pt", "#"];
+    for marker in markers {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let pos = search_from + rel;
+            search_from = pos + marker.len();
+
+            // Ensure marker starts at a word boundary (unless '#')
+            if marker != "#" && pos > 0 {
+                let prev = bytes[pos - 1];
+                if prev.is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
+
+            let after = &title[pos + marker.len()..];
+            if let Some((num, consumed)) = parse_leading_number(after) {
+                let before = title[..pos].trim();
+                let tail = after[consumed..].trim();
+                let base = if before.chars().count() >= 3 {
+                    before.to_string()
+                } else if !tail.is_empty() {
+                    tail.to_string()
+                } else {
+                    before.to_string()
+                };
+                return Some((clean_episode_base(&base), num));
+            }
+        }
+    }
+
+    // 3. Check fractional part notation like "(1/3)" or "1/2"
+    for (idx, tok) in title.split_whitespace().enumerate() {
+        let stripped = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.'));
+        if let Some((a, b)) = stripped.split_once('/') {
+            if let (Ok(n), Ok(total)) = (a.parse::<i32>(), b.parse::<i32>()) {
+                if n >= 1 && total >= 2 && n <= total && total <= 30 {
+                    let base: String = title
+                        .split_whitespace()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .map(|(_, w)| w)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return Some((clean_episode_base(&base), n));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_leading_number(s: &str) -> Option<(i32, usize)> {
+    let mut offset = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '.' | ':' | '-' | '_' | '#') {
+            offset = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let rest = &s[offset..];
+    let digit_end = rest
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .map(|(i, ch)| i + ch.len_utf8())
+        .last()?;
+    let num = rest[..digit_end].parse::<i32>().ok()?;
+    if num <= 0 || num > 9999 {
+        return None;
+    }
+    Some((num, offset + digit_end))
+}
+
+fn clean_episode_base(raw: &str) -> String {
+    raw.trim_matches(|c: char| matches!(c, '-' | '|' | ':' | '(' | ')' | '[' | ']' | '•' | ' '))
+        .trim()
+        .to_string()
+}
+
+fn normalize_compare_text(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn token_overlap_ratio(a: &str, b: &str) -> f32 {
+    let set_a: HashSet<&str> = a.split_whitespace().filter(|w| w.chars().count() >= 2).collect();
+    let set_b: HashSet<&str> = b.split_whitespace().filter(|w| w.chars().count() >= 2).collect();
+    if set_a.is_empty() || set_b.is_empty() {
+        return 0.0;
+    }
+    let inter = set_a.intersection(&set_b).count();
+    let denom = set_a.len().min(set_b.len());
+    (inter as f32) / (denom as f32)
 }
 
 fn extract_text(val: Option<&Value>) -> Option<String> {
@@ -1591,19 +2684,63 @@ fn extract_text(val: Option<&Value>) -> Option<String> {
 }
 
 fn parse_duration_str(s: &str) -> Option<i64> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
+    let trimmed = s.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
     match parts.len() {
         2 => {
-            let m = parts[0].parse::<i64>().ok()?;
-            let sec = parts[1].parse::<i64>().ok()?;
-            Some(m * 60 + sec)
+            let m = parts[0].trim().parse::<i64>().ok()?;
+            let sec = parts[1].trim().parse::<i64>().ok()?;
+            return Some(m * 60 + sec);
         }
         3 => {
-            let h = parts[0].parse::<i64>().ok()?;
-            let m = parts[1].parse::<i64>().ok()?;
-            let sec = parts[2].parse::<i64>().ok()?;
-            Some(h * 3600 + m * 60 + sec)
+            let h = parts[0].trim().parse::<i64>().ok()?;
+            let m = parts[1].trim().parse::<i64>().ok()?;
+            let sec = parts[2].trim().parse::<i64>().ok()?;
+            return Some(h * 3600 + m * 60 + sec);
         }
-        _ => None,
+        _ => {}
+    }
+
+    // Podcast episode durations on YTM often look like "42 min", "1 hr 15 min", "1h 20m"
+    let lower = trimmed.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let mut total_secs: i64 = 0;
+    let mut matched = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Ok(val) = tok.parse::<i64>() {
+            if let Some(unit) = tokens.get(i + 1) {
+                let u = unit.trim_matches(|c: char| c.is_ascii_punctuation() && c != '.');
+                if u.starts_with("hr")
+                    || u.starts_with("hour")
+                    || u == "ชม."
+                    || u == "ชม"
+                    || u.starts_with("ชั่วโมง")
+                {
+                    total_secs += val * 3600;
+                    matched = true;
+                    i += 2;
+                    continue;
+                } else if u.starts_with("min") || u == "นาที" {
+                    total_secs += val * 60;
+                    matched = true;
+                    i += 2;
+                    continue;
+                } else if u.starts_with("sec") || u == "วินาที" {
+                    total_secs += val;
+                    matched = true;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if matched && total_secs > 0 {
+        Some(total_secs)
+    } else {
+        None
     }
 }

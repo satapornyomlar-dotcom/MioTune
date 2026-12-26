@@ -54,6 +54,31 @@ impl BitrateQuality {
     }
 }
 
+/// User-selectable search / browse category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    Songs,
+    Live,
+    Podcast,
+}
+
+impl Default for SearchMode {
+    fn default() -> Self {
+        Self::Songs
+    }
+}
+
+impl SearchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Songs => "songs",
+            Self::Live => "live",
+            Self::Podcast => "podcast",
+        }
+    }
+}
+
 /// Normalized track metadata shared across Desktop, Android, and iOS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +92,8 @@ pub struct Track {
     pub duration_secs: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plays: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 
 /// Compact artist card shown in Search Top Result and "Fans might also like".
