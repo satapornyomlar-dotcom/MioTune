@@ -21,6 +21,7 @@ struct AppState {
     cache: Arc<RollingCache>,
     store: LocalStore,
     search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
+    stream_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,13 +64,22 @@ struct TogglePlaylistTrackResult {
     playlists: Vec<SavedPlaylist>,
 }
 
-fn protocol_url_for_key(key: &str) -> String {
-    #[cfg(any(target_os = "windows", target_os = "android"))]
+fn protocol_url_for_key(key: &str, stream_port: u16) -> String {
+    #[cfg(target_os = "android")]
     {
+        if stream_port > 0 {
+            return format!("http://127.0.0.1:{stream_port}/track/{key}");
+        }
+        format!("http://miotune.localhost/track/{key}")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = stream_port;
         format!("http://miotune.localhost/track/{key}")
     }
     #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
+        let _ = stream_port;
         format!("miotune://localhost/track/{key}")
     }
 }
@@ -213,7 +223,7 @@ async fn get_audio_stream(
         .map_err(|err| err.to_string())?;
 
     Ok(PlaybackPayload {
-        playback_url: protocol_url_for_key(&res.key),
+        playback_url: protocol_url_for_key(&res.key, state.stream_port),
         cached: res.was_cached,
         cache_bytes: res.size_bytes,
         total_cache_bytes: res.total_cache_bytes,
@@ -598,11 +608,30 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("miotune-data"));
 
+            let cache = Arc::new(RollingCache::new(cache_dir, DEFAULT_CACHE_LIMIT_BYTES));
+
+            #[cfg(target_os = "android")]
+            let stream_port = match std::net::TcpListener::bind("127.0.0.1:0") {
+                Ok(listener) => {
+                    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                    if port > 0 && listener.set_nonblocking(true).is_ok() {
+                        crate::core::stream_server::spawn_from_std(listener, Arc::clone(&cache));
+                        port
+                    } else {
+                        0
+                    }
+                }
+                Err(_) => 0,
+            };
+            #[cfg(not(target_os = "android"))]
+            let stream_port: u16 = 0;
+
             app.manage(AppState {
                 provider: CompositeProvider::default(),
-                cache: Arc::new(RollingCache::new(cache_dir, DEFAULT_CACHE_LIMIT_BYTES)),
+                cache,
                 store: LocalStore::new(data_dir),
                 search_cache: RwLock::new(HashMap::new()),
+                stream_port,
             });
 
             let warm_handle = app.handle().clone();

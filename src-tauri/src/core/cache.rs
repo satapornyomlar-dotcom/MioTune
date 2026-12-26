@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
@@ -15,7 +15,8 @@ use tokio::sync::Notify;
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 200 * 1024 * 1024;
 const INITIAL_PREBUFFER_BYTES: u64 = 256 * 1024; // 256 KB -> starts playback in ~0.3-0.5s
 const DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024; // 1 MB Range chunks bypass YouTube throttling
-const MAX_RANGE_SLICE_BYTES: u64 = 512 * 1024; // 512 KB per HTTP 206 response to WebView
+const MAX_RANGE_SLICE_BYTES: u64 = 512 * 1024; // 512 KB per HTTP 206 response on Desktop WebView2
+const STREAM_CHUNK_BYTES: u64 = 64 * 1024; // 64 KB TCP socket write chunks for Android streaming
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,7 +238,8 @@ impl RollingCache {
             });
         }
 
-        // Register active progressive download and continue in background
+        // Register active progressive download and continue in background on BOTH Windows & Android.
+        // Playback starts immediately from the initial 256 KB buffer while 1 MB chunks finish caching.
         let active = Arc::new(ActiveDownload {
             total_size,
             mime_type: clean_mime,
@@ -361,6 +363,94 @@ impl RollingCache {
             was_cached: false,
             total_cache_bytes: total_cache,
         })
+    }
+
+    /// Returns `(total_size, mime_type)` for the local HTTP streaming server (Android).
+    pub fn get_stream_meta(&self, raw_key: &str) -> Option<(u64, String)> {
+        let safe_key: String = raw_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_key.is_empty() {
+            return None;
+        }
+
+        if let Ok(meta) = fs::metadata(&self.audio_path(&safe_key)) {
+            if meta.len() > 0 {
+                return Some((meta.len(), self.lookup_mime(&safe_key)));
+            }
+        }
+
+        if let Ok(guard) = self.active.read() {
+            if let Some(active) = guard.get(&safe_key) {
+                if active.total_size > 0 && !active.failed.load(Ordering::Acquire) {
+                    return Some((active.total_size, active.mime_type.clone()));
+                }
+            }
+        }
+
+        if let Ok(meta) = fs::metadata(&self.audio_path(&safe_key)) {
+            if meta.len() > 0 {
+                return Some((meta.len(), self.lookup_mime(&safe_key)));
+            }
+        }
+
+        None
+    }
+
+    /// Streams the next chunk (`<= 64 KB`) at `cursor..=end` for the local HTTP
+    /// streaming server, waiting cleanly for background chunks if still downloading.
+    pub async fn read_stream_chunk(&self, raw_key: &str, cursor: u64, end: u64) -> Option<Vec<u8>> {
+        let safe_key: String = raw_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_key.is_empty() || cursor > end {
+            return None;
+        }
+
+        let chunk_end = end.min(cursor.saturating_add(STREAM_CHUNK_BYTES - 1));
+
+        // Fast path: fully cached on disk
+        if let Some(bytes) = read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end) {
+            return Some(bytes);
+        }
+
+        // Progressive path: currently downloading in background
+        let active = self.active.read().ok()?.get(&safe_key).cloned();
+        let Some(active) = active else {
+            return read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end);
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let notified = active.notify.notified();
+            let written = active.written_bytes.load(Ordering::Acquire);
+
+            if written > cursor {
+                let avail_end = chunk_end.min(written - 1);
+                if let Some(bytes) = read_raw_bytes(&self.part_path(&safe_key), cursor, avail_end) {
+                    return Some(bytes);
+                }
+                if let Some(bytes) = read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end) {
+                    return Some(bytes);
+                }
+            }
+
+            if active.finished.load(Ordering::Acquire) {
+                return read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end);
+            }
+
+            if active.failed.load(Ordering::Acquire) {
+                return None;
+            }
+
+            if Instant::now() >= deadline {
+                return None;
+            }
+
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
     }
 
     /// Serves an HTTP byte range from either the completed cache file, the live
@@ -540,6 +630,24 @@ impl RollingCache {
     }
 }
 
+fn read_raw_bytes(path: &PathBuf, start: u64, max_end: u64) -> Option<Vec<u8>> {
+    if max_end < start {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    let file_len = meta.len();
+    if start >= file_len {
+        return None;
+    }
+    let actual_end = max_end.min(file_len - 1);
+    let len = (actual_end - start + 1) as usize;
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn read_exact_window(
     path: &PathBuf,
     start: u64,
@@ -570,10 +678,7 @@ fn read_exact_window(
 fn compute_range(range_header: Option<&str>, total: u64) -> Option<(u64, u64, bool)> {
     match range_header.and_then(|h| parse_range(h, total)) {
         Some((s, e)) => Some((s, e, true)),
-        None => {
-            let e = (total - 1).min(MAX_RANGE_SLICE_BYTES - 1);
-            Some((0, e, total > MAX_RANGE_SLICE_BYTES))
-        }
+        None => Some((0, total - 1, false)),
     }
 }
 
@@ -595,12 +700,7 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     let requested_end = if end_str.trim().is_empty() {
         (start + MAX_RANGE_SLICE_BYTES - 1).min(total - 1)
     } else {
-        end_str
-            .trim()
-            .parse::<u64>()
-            .ok()?
-            .min(total - 1)
-            .min(start + MAX_RANGE_SLICE_BYTES - 1)
+        end_str.trim().parse::<u64>().ok()?.min(total - 1)
     };
 
     if requested_end < start {
