@@ -424,6 +424,52 @@
           </div>
         </div>
 
+        <!-- Windows Native Overlay & Global Shortcut (Desktop only, hidden on Android) -->
+        <div class="settings-block desktop-only" id="overlay-settings-block">
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">In-Game / Desktop Overlay</div>
+              <div class="modal-desc">
+                Lightweight Windows overlay (never steals game/browser focus)
+              </div>
+            </div>
+            <button
+              id="toggle-overlay-enabled"
+              class="switch-btn"
+              type="button"
+              role="switch"
+              aria-checked="true"
+              aria-label="Toggle Native Overlay"
+            >
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+          <div class="overlay-shortcut-row">
+            <span class="overlay-shortcut-label">Overlay Shortcut</span>
+            <div class="overlay-shortcut-controls">
+              <button
+                id="overlay-shortcut-btn"
+                class="shortcut-capture-btn"
+                type="button"
+                title="Click then press a new shortcut (e.g. Alt+M or Ctrl+Shift+M)"
+              >
+                Alt+M
+              </button>
+              <button
+                id="overlay-shortcut-reset"
+                class="pill-btn small"
+                type="button"
+                title="Reset to Alt+M"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+          <div id="overlay-shortcut-hint" class="modal-desc overlay-shortcut-hint">
+            Click the shortcut box to change (requires Alt, Ctrl, or Shift + a key).
+          </div>
+        </div>
+
         <!-- Lite UI Mode (Off by default, saved per device) -->
         <div class="settings-block">
           <div class="settings-row">
@@ -447,7 +493,7 @@
         <div class="settings-block">
           <div class="settings-row">
             <div>
-              <div class="settings-label">App Updates (v0.4.3)</div>
+              <div class="settings-label">App Updates (v0.5.0)</div>
               <div id="update-status-text" class="modal-desc">Auto-checks on startup</div>
             </div>
             <button id="check-update-btn" class="pill-btn" type="button">Check Now</button>
@@ -476,7 +522,7 @@
               <div class="modal-desc">
                 In-app: <code>Space</code> Play/Pause, <code>←/→</code> Seek ±5s, <code>M</code> Mute,
                 <code>Ctrl+K</code> Search.<br />
-                Global: Media Keys or <code>Ctrl+Alt+P / ← / → / ↑ / ↓</code>.
+                Global: Media Keys, <code>Ctrl+Alt+P / ← / → / ↑ / ↓</code>, or Overlay shortcut above.
               </div>
             </div>
 

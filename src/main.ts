@@ -162,6 +162,24 @@ interface ReleaseUpdateInfo {
   notes: string;
 }
 
+interface OverlayConfig {
+  enabled: boolean;
+  shortcut: string;
+  x: number | null;
+  y: number | null;
+}
+
+interface OverlaySyncPayload {
+  trackId: string | null;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  durationSecs: number;
+  positionSecs: number;
+  isPlaying: boolean;
+  volume: number;
+}
+
 interface ToggleLikeResult {
   liked: boolean;
   tracks: Track[];
@@ -347,6 +365,18 @@ const eqTrebleSlider = document.getElementById("eq-treble") as HTMLInputElement;
 const eqBassVal = document.getElementById("eq-bass-val") as HTMLSpanElement;
 const eqMidVal = document.getElementById("eq-mid-val") as HTMLSpanElement;
 const eqTrebleVal = document.getElementById("eq-treble-val") as HTMLSpanElement;
+const toggleOverlayEnabledBtn = document.getElementById(
+  "toggle-overlay-enabled"
+) as HTMLButtonElement;
+const overlayShortcutBtn = document.getElementById(
+  "overlay-shortcut-btn"
+) as HTMLButtonElement;
+const overlayShortcutResetBtn = document.getElementById(
+  "overlay-shortcut-reset"
+) as HTMLButtonElement;
+const overlayShortcutHint = document.getElementById(
+  "overlay-shortcut-hint"
+) as HTMLDivElement;
 const toggleLiteUiBtn = document.getElementById("toggle-lite-ui") as HTMLButtonElement;
 const advToggleBtn = document.getElementById("adv-toggle") as HTMLButtonElement;
 const advToggleLabel = document.getElementById("adv-toggle-label") as HTMLSpanElement;
@@ -702,7 +732,7 @@ function applyLiteUi(enabled: boolean, save = true): void {
   }
 }
 
-function applySliderVolume(val: number, save = true): void {
+function applySliderVolume(val: number, save = true, fromOverlay = false): void {
   if (ANDROID_MODE) {
     // On Android phones & car head units, keep internal WebView gain at 100%
     // so device hardware buttons & steering wheel controls manage full range.
@@ -723,6 +753,160 @@ function applySliderVolume(val: number, save = true): void {
     } catch {
       // Ignore
     }
+  }
+  if (!fromOverlay) {
+    syncOverlayState();
+  }
+}
+
+/* ================= Windows Native Overlay Sync & Settings ================= */
+let overlayConfig: OverlayConfig = {
+  enabled: true,
+  shortcut: "Alt+M",
+  x: null,
+  y: null,
+};
+let isCapturingOverlayShortcut = false;
+let mainOpenedFromOverlay = false;
+
+function syncOverlayState(): void {
+  if (ANDROID_MODE || !isTauriEnv()) return;
+  const dur =
+    Number.isFinite(audioEl.duration) && audioEl.duration > 0
+      ? audioEl.duration
+      : currentTrack?.durationSecs || 0;
+  const pos =
+    currentAudioLoaded && Number.isFinite(audioEl.currentTime)
+      ? Math.max(0, audioEl.currentTime)
+      : 0;
+  const payload: OverlaySyncPayload = {
+    trackId: currentTrack?.id ?? null,
+    title: currentTrack?.title ?? "No track playing",
+    artist: currentTrack?.artist ?? "MioTune",
+    thumbnail: currentTrack?.thumbnail ?? "",
+    durationSecs: dur,
+    positionSecs: pos,
+    isPlaying: currentAudioLoaded && !audioEl.paused && !audioEl.ended,
+    volume: sliderVolume,
+  };
+  void invoke("sync_overlay_state", { payload }).catch(() => {});
+}
+
+function renderOverlaySettingsUi(hintMsg?: string, isError = false): void {
+  if (ANDROID_MODE) return;
+  toggleOverlayEnabledBtn.setAttribute("aria-checked", String(overlayConfig.enabled));
+  overlayShortcutBtn.disabled = !overlayConfig.enabled;
+  overlayShortcutResetBtn.disabled = !overlayConfig.enabled;
+  overlayShortcutBtn.classList.toggle("recording", isCapturingOverlayShortcut);
+  overlayShortcutBtn.textContent = isCapturingOverlayShortcut
+    ? "Press keys..."
+    : overlayConfig.shortcut;
+  overlayShortcutHint.classList.toggle("error", isError);
+  if (hintMsg !== undefined) {
+    overlayShortcutHint.textContent = hintMsg;
+  } else if (isCapturingOverlayShortcut) {
+    overlayShortcutHint.textContent =
+      "Press Alt / Ctrl / Shift + a key (Esc to cancel).";
+  } else {
+    overlayShortcutHint.textContent =
+      "Click the shortcut box to change (requires Alt, Ctrl, or Shift + a key).";
+  }
+}
+
+function stopOverlayShortcutCapture(): void {
+  if (!isCapturingOverlayShortcut) return;
+  isCapturingOverlayShortcut = false;
+  renderOverlaySettingsUi();
+}
+
+function keyEventToShortcutString(e: KeyboardEvent): string | null {
+  if (
+    e.key === "Control" ||
+    e.key === "Alt" ||
+    e.key === "Shift" ||
+    e.key === "Meta" ||
+    e.key === "OS" ||
+    e.key === "AltGraph"
+  ) {
+    return null;
+  }
+
+  let mainKey: string | null = null;
+  const code = e.code || "";
+  if (/^Key[A-Z]$/.test(code)) {
+    mainKey = code.slice(3);
+  } else if (/^Digit[0-9]$/.test(code)) {
+    mainKey = code.slice(5);
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    mainKey = code;
+  } else {
+    const codeMap: Record<string, string> = {
+      Space: "Space",
+      Tab: "Tab",
+      Backquote: "Backquote",
+      Minus: "Minus",
+      Equal: "Equal",
+      BracketLeft: "BracketLeft",
+      BracketRight: "BracketRight",
+      Semicolon: "Semicolon",
+      Quote: "Quote",
+      Comma: "Comma",
+      Period: "Period",
+      Slash: "Slash",
+      Backslash: "Backslash",
+      Insert: "Insert",
+      Delete: "Delete",
+      Home: "Home",
+      End: "End",
+      PageUp: "PageUp",
+      PageDown: "PageDown",
+      ArrowUp: "Up",
+      ArrowDown: "Down",
+      ArrowLeft: "Left",
+      ArrowRight: "Right",
+    };
+    mainKey = codeMap[code] ?? null;
+  }
+
+  if (!mainKey) return null;
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Super");
+  if (parts.length === 0) return "";
+  parts.push(mainKey);
+  return parts.join("+");
+}
+
+async function saveOverlaySettings(enabled: boolean, shortcut: string): Promise<void> {
+  if (ANDROID_MODE) return;
+  if (!isTauriEnv()) {
+    overlayConfig = { ...overlayConfig, enabled, shortcut };
+    isCapturingOverlayShortcut = false;
+    renderOverlaySettingsUi();
+    showToast(`Overlay shortcut: ${shortcut}`);
+    return;
+  }
+  try {
+    const saved = await invoke<OverlayConfig>("set_overlay_config", {
+      enabled,
+      shortcut,
+    });
+    overlayConfig = saved;
+    isCapturingOverlayShortcut = false;
+    renderOverlaySettingsUi();
+    showToast(
+      saved.enabled
+        ? `Overlay enabled (${saved.shortcut})`
+        : "Overlay disabled"
+    );
+  } catch (err) {
+    isCapturingOverlayShortcut = false;
+    const msg = String(err);
+    renderOverlaySettingsUi(msg, true);
+    showToast(msg);
   }
 }
 
@@ -855,6 +1039,7 @@ function restoreLastTrack(): void {
     }
     updateLikeButtonUi();
     syncPodcastControlsUi();
+    syncOverlayState();
   } catch {
     // Ignore corrupt data
   }
@@ -1032,6 +1217,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
     updateStatusText.textContent = "Checking for updates...";
   }
 
+  let desktopCheckErr: string | null = null;
   if (!ANDROID_MODE) {
     try {
       const update = await checkDesktopUpdate();
@@ -1047,8 +1233,8 @@ async function runUpdateCheck(manual = false): Promise<void> {
         showUpdatePopup(update.version, "Update & Restart", update.body);
         return;
       }
-    } catch {
-      // Fallback
+    } catch (err) {
+      desktopCheckErr = String(err);
     }
   }
 
@@ -1061,7 +1247,9 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateBannerText.textContent = `MioTune v${info.latestVersion} is available!`;
       updateActionBtn.textContent = label;
       updateBanner.classList.remove("hidden");
-      updateStatusText.textContent = `New version v${info.latestVersion} available`;
+      updateStatusText.textContent = desktopCheckErr
+        ? `New v${info.latestVersion} available (manual installer)`
+        : `New version v${info.latestVersion} available`;
       checkUpdateBtn.textContent = label;
       checkUpdateBtn.classList.add("active");
       showUpdatePopup(info.latestVersion, label, info.notes);
@@ -1069,7 +1257,9 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateStatusText.textContent = `You're up to date (v${info.currentVersion})`;
     }
   } catch (err) {
-    if (manual) updateStatusText.textContent = `Check failed: ${String(err)}`;
+    if (manual) {
+      updateStatusText.textContent = `Check failed: ${String(err)}`;
+    }
   }
 }
 
@@ -1093,6 +1283,9 @@ async function performPendingUpdate(): Promise<void> {
     let downloadedBytes = 0;
 
     try {
+      // Release native overlay handles & allow CloseRequested to exit cleanly for Windows MSI/NSIS
+      await invoke("prepare_for_update", { updating: true }).catch(() => {});
+
       await pendingDesktopUpdate.downloadAndInstall((event) => {
         if (event.event === "Started") {
           totalBytes = event.data.contentLength || 0;
@@ -1111,12 +1304,13 @@ async function performPendingUpdate(): Promise<void> {
         } else if (event.event === "Finished") {
           updateProgressFill.style.width = "100%";
           updateModalConfirm.textContent = "Installing...";
-          updateModalDesc.textContent = "Installing quietly... MioTune will restart automatically.";
+          updateModalDesc.textContent = "Installing update... MioTune will restart automatically.";
           updateProgressLabel.textContent = "100% — Installing...";
         }
       });
       await relaunch();
     } catch (err) {
+      void invoke("prepare_for_update", { updating: false }).catch(() => {});
       updateActionBtn.disabled = false;
       checkUpdateBtn.disabled = false;
       updateModalConfirm.disabled = false;
@@ -2521,6 +2715,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   updateLikeButtonUi();
   syncPodcastControlsUi();
   updateSeekFill(0, 1);
+  syncOverlayState();
   if (activeView === "upnext") renderView();
   else syncPlayingRowHighlight();
 
@@ -2554,6 +2749,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     }
     updateLikeButtonUi();
     syncPodcastControlsUi();
+    syncOverlayState();
 
     const codecLabel = selection.stream.codec
       ? selection.stream.codec.toUpperCase()
@@ -2941,6 +3137,54 @@ function goHome(): void {
   hideSuggestions();
   viewHistory.length = 0;
   navigateTo("home", false);
+  if (!ANDROID_MODE) {
+    void listen<number>("miotune-overlay-seek", (event) => {
+      const target = Number(event.payload);
+      if (
+        currentAudioLoaded &&
+        Number.isFinite(target) &&
+        Number.isFinite(audioEl.duration) &&
+        audioEl.duration > 0
+      ) {
+        const clamped = Math.max(0, Math.min(audioEl.duration, target));
+        audioEl.currentTime = clamped;
+        seekBar.max = String(audioEl.duration);
+        seekBar.value = String(clamped);
+        updateSeekFill(clamped, audioEl.duration);
+        timeDisplay.textContent = `${formatTime(clamped)} / ${formatTime(audioEl.duration)}`;
+        syncOverlayState();
+      }
+    });
+
+    void listen<number>("miotune-overlay-volume", (event) => {
+      const vol = Number(event.payload);
+      if (Number.isFinite(vol)) {
+        applySliderVolume(vol, true, true);
+      }
+    });
+
+    void listen<string>("miotune-overlay-main", (event) => {
+      mainOpenedFromOverlay = true;
+      closeTrackMenu();
+      closePlaylistModal();
+      closeSettingsModal();
+      morePopover.classList.add("hidden");
+      if (event.payload === "search") {
+        window.requestAnimationFrame(() => {
+          searchInput.focus();
+          searchInput.select();
+        });
+      }
+    });
+
+    void invoke<OverlayConfig>("get_overlay_config")
+      .then((cfg) => {
+        overlayConfig = cfg;
+        renderOverlaySettingsUi();
+      })
+      .catch(() => {});
+  }
+
   void refreshHomeFeed();
 }
 
@@ -3020,6 +3264,8 @@ searchInput.addEventListener("keydown", (e) => {
     searchInput.value = suggestions[activeSuggestionIdx];
     renderSuggestions();
   } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
     hideSuggestions();
   }
 });
@@ -3171,7 +3417,10 @@ function tryApplyPendingResume(finalAttempt: boolean): void {
   }
 }
 
-audioEl.addEventListener("loadedmetadata", () => tryApplyPendingResume(false));
+audioEl.addEventListener("loadedmetadata", () => {
+  tryApplyPendingResume(false);
+  syncOverlayState();
+});
 audioEl.addEventListener("canplay", () => tryApplyPendingResume(true));
 audioEl.addEventListener("play", () => {
   setPlayIcon(true);
@@ -3180,12 +3429,18 @@ audioEl.addEventListener("play", () => {
   } else {
     resumeAudioCtxIfNeeded();
   }
+  syncOverlayState();
 });
 audioEl.addEventListener("pause", () => {
   setPlayIcon(false);
   maybeSaveResumePosition(true);
+  syncOverlayState();
 });
-audioEl.addEventListener("ended", () => void playNext(true));
+audioEl.addEventListener("seeked", () => syncOverlayState());
+audioEl.addEventListener("ended", () => {
+  syncOverlayState();
+  void playNext(true);
+});
 audioEl.addEventListener("error", () => {
   if (!currentAudioLoaded || !currentTrack || !isTauriEnv()) return;
   const failedTrack = currentTrack;
@@ -3294,11 +3549,68 @@ seekBar.addEventListener("touchcancel", commitSeekAndHide, { passive: true });
 window.addEventListener("pointerup", commitSeekAndHide);
 window.addEventListener("pointercancel", commitSeekAndHide);
 
+/* ================= Overlay Shortcut Recorder (Capture Phase) ================= */
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!isCapturingOverlayShortcut) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      stopOverlayShortcutCapture();
+      return;
+    }
+    const combo = keyEventToShortcutString(e);
+    if (combo === null) return; // Lone modifier pressed; wait for main key
+    if (combo === "") {
+      renderOverlaySettingsUi(
+        "Please include Alt, Ctrl, or Shift with the key.",
+        true
+      );
+      return;
+    }
+    void saveOverlaySettings(overlayConfig.enabled, combo);
+  },
+  true
+);
+
 /* ================= In-App Keyboard Shortcuts (Focused Window Only) ================= */
 window.addEventListener("keydown", (e) => {
+  if (isCapturingOverlayShortcut) return;
+
   const target = e.target as HTMLElement | null;
   const tag = target?.tagName || "";
   const isTyping = tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable;
+
+  if (e.key === "Escape") {
+    if (!suggestionsListEl.classList.contains("hidden")) {
+      hideSuggestions();
+      return;
+    }
+    const hadOverlayPopup =
+      !trackMenu.classList.contains("hidden") ||
+      !playlistModal.classList.contains("hidden") ||
+      !settingsModal.classList.contains("hidden") ||
+      !morePopover.classList.contains("hidden");
+    if (hadOverlayPopup) {
+      closeTrackMenu();
+      closePlaylistModal();
+      closeSettingsModal();
+      morePopover.classList.add("hidden");
+      return;
+    }
+    if (!ANDROID_MODE && isTauriEnv() && mainOpenedFromOverlay) {
+      e.preventDefault();
+      if (isTyping) searchInput.blur();
+      mainOpenedFromOverlay = false;
+      void invoke<boolean>("overlay_return_to_previous_app").catch(() => {});
+      return;
+    }
+    if (isTyping) {
+      searchInput.blur();
+    }
+    return;
+  }
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
@@ -3323,10 +3635,6 @@ window.addEventListener("keydown", (e) => {
     audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
   } else if (e.key.toLowerCase() === "m") {
     muteBtn.click();
-  } else if (e.key === "Escape") {
-    closeTrackMenu();
-    closePlaylistModal();
-    closeSettingsModal();
   }
 });
 
@@ -3335,15 +3643,21 @@ async function openSettingsModal(): Promise<void> {
     cacheStatsText.textContent = "0.0 MB / 200.0 MB (0 tracks)";
     instancesTextarea.value =
       "https://pipedapi.kavin.rocks\nhttps://api.piped.private.coffee\nhttps://pipedapi.adminforge.de";
+    renderOverlaySettingsUi();
     settingsModal.classList.remove("hidden");
     return;
   }
 
   try {
-    const [list, stats] = await Promise.all([
+    const [list, stats, ovCfg] = await Promise.all([
       invoke<string[]>("get_instances"),
       invoke<CacheStats>("get_cache_stats"),
+      ANDROID_MODE
+        ? Promise.resolve(overlayConfig)
+        : invoke<OverlayConfig>("get_overlay_config").catch(() => overlayConfig),
     ]);
+    overlayConfig = ovCfg;
+    renderOverlaySettingsUi();
     instancesTextarea.value = list.join("\n");
     cacheStatsText.textContent = `${formatMb(stats.totalBytes)} / ${formatMb(stats.maxBytes)} (${stats.fileCount} tracks)`;
     settingsModal.classList.remove("hidden");
@@ -3353,6 +3667,7 @@ async function openSettingsModal(): Promise<void> {
 }
 
 function closeSettingsModal(): void {
+  stopOverlayShortcutCapture();
   settingsModal.classList.add("hidden");
 }
 
@@ -3423,6 +3738,22 @@ soundResetBtn.addEventListener("click", () => {
   showToast("Sound reset to Original");
 });
 
+toggleOverlayEnabledBtn.addEventListener("click", () => {
+  stopOverlayShortcutCapture();
+  void saveOverlaySettings(!overlayConfig.enabled, overlayConfig.shortcut);
+});
+
+overlayShortcutBtn.addEventListener("click", () => {
+  if (!overlayConfig.enabled) return;
+  isCapturingOverlayShortcut = !isCapturingOverlayShortcut;
+  renderOverlaySettingsUi();
+});
+
+overlayShortcutResetBtn.addEventListener("click", () => {
+  stopOverlayShortcutCapture();
+  void saveOverlaySettings(overlayConfig.enabled, "Alt+M");
+});
+
 toggleLiteUiBtn.addEventListener("click", () => {
   applyLiteUi(!liteUiEnabled, true);
   showToast(liteUiEnabled ? "Lite UI Mode enabled" : "Lite UI Mode disabled");
@@ -3485,6 +3816,54 @@ if (isTauriEnv()) {
         break;
     }
   });
+  if (!ANDROID_MODE) {
+    void listen<number>("miotune-overlay-seek", (event) => {
+      const target = Number(event.payload);
+      if (
+        currentAudioLoaded &&
+        Number.isFinite(target) &&
+        Number.isFinite(audioEl.duration) &&
+        audioEl.duration > 0
+      ) {
+        const clamped = Math.max(0, Math.min(audioEl.duration, target));
+        audioEl.currentTime = clamped;
+        seekBar.max = String(audioEl.duration);
+        seekBar.value = String(clamped);
+        updateSeekFill(clamped, audioEl.duration);
+        timeDisplay.textContent = `${formatTime(clamped)} / ${formatTime(audioEl.duration)}`;
+        syncOverlayState();
+      }
+    });
+
+    void listen<number>("miotune-overlay-volume", (event) => {
+      const vol = Number(event.payload);
+      if (Number.isFinite(vol)) {
+        applySliderVolume(vol, true, true);
+      }
+    });
+
+    void listen<string>("miotune-overlay-main", (event) => {
+      mainOpenedFromOverlay = true;
+      closeTrackMenu();
+      closePlaylistModal();
+      closeSettingsModal();
+      morePopover.classList.add("hidden");
+      if (event.payload === "search") {
+        window.requestAnimationFrame(() => {
+          searchInput.focus();
+          searchInput.select();
+        });
+      }
+    });
+
+    void invoke<OverlayConfig>("get_overlay_config")
+      .then((cfg) => {
+        overlayConfig = cfg;
+        renderOverlaySettingsUi();
+      })
+      .catch(() => {});
+  }
+
   void refreshHomeFeed();
   void refreshLiked();
   void refreshPlaylists();

@@ -1,4 +1,5 @@
 pub mod core;
+pub mod overlay;
 
 use crate::core::cache::{CacheStats, RollingCache, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::core::storage::{LocalStore, SavedPlaylist};
@@ -7,9 +8,15 @@ use crate::core::{
     AlbumPage, ArtistPage, BitrateQuality, CompositeProvider, ImportedPlaylist, MusicProvider,
     RadioResponse, SearchMode, SearchResponse, StreamSelection, Track,
 };
+use crate::overlay::{
+    normalize_and_validate_shortcut, OverlayConfig, OverlayController, OverlaySyncPayload,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(desktop)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::RwLock;
@@ -22,6 +29,10 @@ struct AppState {
     store: LocalStore,
     search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
     stream_port: u16,
+    overlay: Arc<OverlayController>,
+    is_updating: AtomicBool,
+    #[cfg(desktop)]
+    active_overlay_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -554,16 +565,217 @@ async fn set_instances(
         .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+fn get_overlay_config(state: State<'_, AppState>) -> OverlayConfig {
+    state.overlay.get_config()
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_overlay_shortcut(
+    normalized: &str,
+) -> Result<tauri_plugin_global_shortcut::Shortcut, String> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+
+    let mut mods = Modifiers::empty();
+    let mut key_code: Option<Code> = None;
+
+    for part in normalized.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part {
+            "Ctrl" => mods |= Modifiers::CONTROL,
+            "Alt" => mods |= Modifiers::ALT,
+            "Shift" => mods |= Modifiers::SHIFT,
+            "Super" => mods |= Modifiers::SUPER,
+            k => {
+                let code = match k {
+                    "A" => Code::KeyA,
+                    "B" => Code::KeyB,
+                    "C" => Code::KeyC,
+                    "D" => Code::KeyD,
+                    "E" => Code::KeyE,
+                    "F" => Code::KeyF,
+                    "G" => Code::KeyG,
+                    "H" => Code::KeyH,
+                    "I" => Code::KeyI,
+                    "J" => Code::KeyJ,
+                    "K" => Code::KeyK,
+                    "L" => Code::KeyL,
+                    "M" => Code::KeyM,
+                    "N" => Code::KeyN,
+                    "O" => Code::KeyO,
+                    "P" => Code::KeyP,
+                    "Q" => Code::KeyQ,
+                    "R" => Code::KeyR,
+                    "S" => Code::KeyS,
+                    "T" => Code::KeyT,
+                    "U" => Code::KeyU,
+                    "V" => Code::KeyV,
+                    "W" => Code::KeyW,
+                    "X" => Code::KeyX,
+                    "Y" => Code::KeyY,
+                    "Z" => Code::KeyZ,
+                    "0" => Code::Digit0,
+                    "1" => Code::Digit1,
+                    "2" => Code::Digit2,
+                    "3" => Code::Digit3,
+                    "4" => Code::Digit4,
+                    "5" => Code::Digit5,
+                    "6" => Code::Digit6,
+                    "7" => Code::Digit7,
+                    "8" => Code::Digit8,
+                    "9" => Code::Digit9,
+                    "F1" => Code::F1,
+                    "F2" => Code::F2,
+                    "F3" => Code::F3,
+                    "F4" => Code::F4,
+                    "F5" => Code::F5,
+                    "F6" => Code::F6,
+                    "F7" => Code::F7,
+                    "F8" => Code::F8,
+                    "F9" => Code::F9,
+                    "F10" => Code::F10,
+                    "F11" => Code::F11,
+                    "F12" => Code::F12,
+                    "F13" => Code::F13,
+                    "F14" => Code::F14,
+                    "F15" => Code::F15,
+                    "F16" => Code::F16,
+                    "F17" => Code::F17,
+                    "F18" => Code::F18,
+                    "F19" => Code::F19,
+                    "F20" => Code::F20,
+                    "F21" => Code::F21,
+                    "F22" => Code::F22,
+                    "F23" => Code::F23,
+                    "F24" => Code::F24,
+                    "Space" => Code::Space,
+                    "Tab" => Code::Tab,
+                    "Insert" => Code::Insert,
+                    "Delete" => Code::Delete,
+                    "Home" => Code::Home,
+                    "End" => Code::End,
+                    "PageUp" => Code::PageUp,
+                    "PageDown" => Code::PageDown,
+                    "Up" => Code::ArrowUp,
+                    "Down" => Code::ArrowDown,
+                    "Left" => Code::ArrowLeft,
+                    "Right" => Code::ArrowRight,
+                    "Backquote" => Code::Backquote,
+                    "Minus" => Code::Minus,
+                    "Equal" => Code::Equal,
+                    "BracketLeft" => Code::BracketLeft,
+                    "BracketRight" => Code::BracketRight,
+                    "Semicolon" => Code::Semicolon,
+                    "Quote" => Code::Quote,
+                    "Comma" => Code::Comma,
+                    "Period" => Code::Period,
+                    "Slash" => Code::Slash,
+                    "Backslash" => Code::Backslash,
+                    _ => return Err(format!("Unsupported shortcut key '{k}'")),
+                };
+                key_code = Some(code);
+            }
+        }
+    }
+
+    if mods.is_empty() {
+        return Err("Shortcut must include Alt, Ctrl, or Shift".into());
+    }
+    let code = key_code.ok_or_else(|| "Shortcut must include a main key".to_string())?;
+    Ok(Shortcut::new(Some(mods), code))
+}
+
+#[tauri::command]
+fn set_overlay_config(
+    enabled: bool,
+    shortcut: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OverlayConfig, String> {
+    let normalized = normalize_and_validate_shortcut(&shortcut)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+        let parsed = parse_windows_overlay_shortcut(&normalized)?;
+
+        let prev_sc = state
+            .active_overlay_shortcut
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+
+        if let Some(old) = prev_sc {
+            let _ = app.global_shortcut().unregister(old);
+        }
+
+        if enabled {
+            if let Err(err) = app.global_shortcut().register(parsed) {
+                // Roll back to previous shortcut if the new one is taken by another app
+                if let Some(old) = prev_sc {
+                    let _ = app.global_shortcut().register(old);
+                }
+                return Err(format!(
+                    "Could not register {normalized} (may be used by another app): {err}"
+                ));
+            }
+            if let Ok(mut guard) = state.active_overlay_shortcut.lock() {
+                *guard = Some(parsed);
+            }
+        } else if let Ok(mut guard) = state.active_overlay_shortcut.lock() {
+            *guard = None;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+
+    Ok(state.overlay.update_config_settings(enabled, normalized))
+}
+
+#[tauri::command]
+fn sync_overlay_state(payload: OverlaySyncPayload, state: State<'_, AppState>) {
+    state.overlay.sync_playback(payload);
+}
+
+#[tauri::command]
+fn overlay_return_to_previous_app(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> bool {
+    state.overlay.return_to_previous_app(&app)
+}
+
+#[tauri::command]
+fn prepare_for_update(updating: bool, state: State<'_, AppState>) {
+    state.is_updating.store(updating, Ordering::SeqCst);
+    if updating {
+        state.overlay.destroy();
+    }
+}
+
 #[cfg(desktop)]
 fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+    #[cfg(target_os = "windows")]
+    {
+        let state = app.state::<AppState>();
+        state.overlay.start(app.handle().clone());
+    }
+
     let show_i = MenuItem::with_id(app, "show", "Show / Hide MioTune", true, None::<&str>)?;
+    #[cfg(target_os = "windows")]
+    let overlay_i = MenuItem::with_id(app, "toggle-overlay", "Toggle Overlay", true, None::<&str>)?;
     let play_i = MenuItem::with_id(app, "toggle-play", "Play / Pause", true, None::<&str>)?;
     let next_i = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+
+    #[cfg(target_os = "windows")]
+    let menu = Menu::with_items(app, &[&show_i, &overlay_i, &play_i, &next_i, &quit_i])?;
+    #[cfg(not(target_os = "windows"))]
     let menu = Menu::with_items(app, &[&show_i, &play_i, &next_i, &quit_i])?;
 
     let mut tray_builder = TrayIconBuilder::new()
@@ -572,14 +784,23 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
+                let state = app.state::<AppState>();
                 if let Some(win) = app.get_webview_window("main") {
                     if win.is_visible().unwrap_or(false) {
+                        let _ = win.set_always_on_top(false);
                         let _ = win.hide();
                     } else {
+                        state.overlay.on_main_shown_externally();
+                        let _ = win.set_always_on_top(false);
+                        let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
                 }
+            }
+            "toggle-overlay" => {
+                let state = app.state::<AppState>();
+                state.overlay.toggle_from_hotkey(app);
             }
             "toggle-play" => {
                 let _ = app.emit("miotune-hotkey", "toggle-play");
@@ -588,6 +809,8 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
                 let _ = app.emit("miotune-hotkey", "next");
             }
             "quit" => {
+                let state = app.state::<AppState>();
+                state.overlay.destroy();
                 app.exit(0);
             }
             _ => {}
@@ -600,7 +823,11 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
             } = event
             {
                 let app = tray.app_handle();
+                let state = app.state::<AppState>();
+                state.overlay.on_main_shown_externally();
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_always_on_top(false);
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
@@ -619,6 +846,21 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, shortcut, event| {
                 if event.state() == ShortcutState::Pressed {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let state = app.state::<AppState>();
+                        let is_overlay = state
+                            .active_overlay_shortcut
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .is_some_and(|sc| sc == *shortcut);
+                        if is_overlay {
+                            state.overlay.toggle_from_hotkey(app);
+                            return;
+                        }
+                    }
+
                     let action = match shortcut.key {
                         Code::MediaPlayPause | Code::KeyP => Some("toggle-play"),
                         Code::MediaTrackNext | Code::ArrowRight => Some("next"),
@@ -648,6 +890,23 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
 
     for sc in shortcuts {
         let _ = app.global_shortcut().register(sc);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let state = app.state::<AppState>();
+        let cfg = state.overlay.get_config();
+        if cfg.enabled {
+            let norm = normalize_and_validate_shortcut(&cfg.shortcut)
+                .unwrap_or_else(|_| crate::overlay::DEFAULT_OVERLAY_SHORTCUT.to_string());
+            if let Ok(sc) = parse_windows_overlay_shortcut(&norm) {
+                if app.global_shortcut().register(sc).is_ok() {
+                    if let Ok(mut guard) = state.active_overlay_shortcut.lock() {
+                        *guard = Some(sc);
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -762,12 +1021,18 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             let stream_port: u16 = 0;
 
+            let overlay = Arc::new(OverlayController::new(data_dir.clone()));
+
             app.manage(AppState {
                 provider,
                 cache,
                 store: LocalStore::new(data_dir),
                 search_cache: RwLock::new(HashMap::new()),
                 stream_port,
+                overlay,
+                is_updating: AtomicBool::new(false),
+                #[cfg(desktop)]
+                active_overlay_shortcut: Mutex::new(None),
             });
 
             let warm_handle = app.handle().clone();
@@ -785,9 +1050,25 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             #[cfg(desktop)]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let state = window.app_handle().state::<AppState>();
+                    // Allow clean process exit when auto-updater installer is replacing binaries
+                    if state.is_updating.load(Ordering::SeqCst) {
+                        state.overlay.destroy();
+                        return;
+                    }
+                    if !state.overlay.return_to_previous_app(window.app_handle()) {
+                        let _ = window.set_always_on_top(false);
+                        let _ = window.hide();
+                    }
+                    api.prevent_close();
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    let state = window.app_handle().state::<AppState>();
+                    state.overlay.on_main_blur(window.app_handle());
+                }
+                _ => {}
             }
             #[cfg(not(desktop))]
             {
@@ -822,7 +1103,12 @@ pub fn run() {
             invalidate_cached_track,
             check_release_update,
             get_instances,
-            set_instances
+            set_instances,
+            get_overlay_config,
+            set_overlay_config,
+            sync_overlay_state,
+            overlay_return_to_previous_app,
+            prepare_for_update
         ]);
 
     builder
