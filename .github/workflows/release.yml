@@ -8,6 +8,15 @@ on:
       - "src-tauri/tauri.conf.json"
       - "src-tauri/Cargo.toml"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Platform to build"
+        type: choice
+        default: all
+        options:
+          - all
+          - android-only
+          - windows-only
 
 permissions:
   contents: write
@@ -19,6 +28,7 @@ concurrency:
 jobs:
   publish-tauri:
     name: Windows Installer (.exe/.msi)
+    if: github.event_name != 'workflow_dispatch' || inputs.target != 'android-only'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -77,6 +87,7 @@ jobs:
 
   publish-android:
     name: Android Universal APK (64-bit & 32-bit)
+    if: github.event_name != 'workflow_dispatch' || inputs.target != 'windows-only'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check_ver.outputs.tag }}
@@ -215,6 +226,8 @@ jobs:
     name: Attach Android APK to GitHub Release
     runs-on: ubuntu-latest
     needs: [publish-tauri, publish-android]
+    permissions:
+      contents: write
     if: always() && needs.publish-android.result == 'success' && needs.publish-android.outputs.skip != 'true'
     steps:
       - name: Download Signed Android APK Artifact
@@ -223,10 +236,16 @@ jobs:
           name: android-universal-apk
 
       - name: Upload Signed Android APK to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.publish-android.outputs.tag }}
-          name: "MioTune ${{ needs.publish-android.outputs.tag }}"
-          files: MioTune-v*-android-universal.apk
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish-android.outputs.tag }}
+        run: |
+          APK=$(ls MioTune-v*-android-universal.apk | head -n 1)
+          echo "Attaching $APK to $REPO release $TAG..."
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "$APK" --repo "$REPO" --title "MioTune $TAG" --notes "Android Universal APK release."
+          fi
