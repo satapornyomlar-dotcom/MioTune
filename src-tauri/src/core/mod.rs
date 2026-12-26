@@ -59,10 +59,85 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
     pub thumbnail: String,
     pub duration_secs: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plays: Option<String>,
+}
+
+/// Compact artist card shown in Search Top Result and "Fans might also like".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+}
+
+/// Compact album/single card shown on an Artist page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+}
+
+/// Rich search response combining top matching artist(s) with pure songs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub top_artist: Option<ArtistSummary>,
+    pub artists: Vec<ArtistSummary>,
+    pub songs: Vec<Track>,
+}
+
+/// Full Artist page modeled after YouTube Music's artist profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPage {
+    pub id: String,
+    pub name: String,
+    pub subscribers: String,
+    pub thumbnail: String,
+    pub shuffle_playlist_id: Option<String>,
+    pub radio_playlist_id: Option<String>,
+    pub top_songs_playlist_id: Option<String>,
+    pub top_songs: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub related_artists: Vec<ArtistSummary>,
+}
+
+/// Full Album / Single page with tracklist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumPage {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub year: String,
+    pub thumbnail: String,
+    pub tracks: Vec<Track>,
+}
+
+/// Interactive Radio tuner chip (e.g., Popular, Japanese rock, J-pop).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioChip {
+    pub label: String,
+    pub params: String,
+}
+
+/// Radio queue response containing tracks plus available tuner chips.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioResponse {
+    pub tracks: Vec<Track>,
+    pub chips: Vec<RadioChip>,
 }
 
 /// Selected audio-only stream metadata.

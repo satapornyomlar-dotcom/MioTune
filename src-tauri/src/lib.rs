@@ -3,7 +3,10 @@ pub mod core;
 use crate::core::cache::{CacheStats, RollingCache, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::core::storage::{LocalStore, SavedPlaylist};
 use crate::core::updater::{check_github_release, ReleaseUpdateInfo};
-use crate::core::{BitrateQuality, CompositeProvider, MusicProvider, StreamSelection, Track};
+use crate::core::{
+    AlbumPage, ArtistPage, BitrateQuality, CompositeProvider, ImportedPlaylist, MusicProvider,
+    RadioResponse, SearchResponse, StreamSelection, Track,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,7 +20,7 @@ struct AppState {
     provider: CompositeProvider,
     cache: Arc<RollingCache>,
     store: LocalStore,
-    search_cache: RwLock<HashMap<String, (Instant, Vec<Track>)>>,
+    search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +39,7 @@ struct HomeFeed {
     recent: Vec<Track>,
     top: Vec<Track>,
     recommended: Vec<Track>,
+    trending: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,13 +61,19 @@ fn protocol_url_for_key(key: &str) -> String {
 }
 
 #[tauri::command]
-async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+async fn search_music(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<SearchResponse, String> {
     let norm = query.trim().to_ascii_lowercase();
     if norm.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SearchResponse {
+            top_artist: None,
+            artists: Vec::new(),
+            songs: Vec::new(),
+        });
     }
 
-    // Serve recent identical searches in 0ms from memory cache
     {
         let guard = state.search_cache.read().await;
         if let Some((ts, cached)) = guard.get(&norm) {
@@ -75,7 +85,8 @@ async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<T
 
     let results = state
         .provider
-        .search(&query)
+        .innertube
+        .search_rich(&query)
         .await
         .map_err(|err| err.to_string())?;
 
@@ -91,11 +102,73 @@ async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<T
 }
 
 #[tauri::command]
+async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let resp = search_music(query, state).await?;
+    Ok(resp.songs)
+}
+
+#[tauri::command]
 async fn get_search_suggestions(
     input: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
     Ok(state.provider.innertube.suggest(&input).await)
+}
+
+#[tauri::command]
+async fn get_artist_page(
+    artist_id: String,
+    state: State<'_, AppState>,
+) -> Result<ArtistPage, String> {
+    state
+        .provider
+        .innertube
+        .get_artist_page(&artist_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_album_page(
+    album_id: String,
+    state: State<'_, AppState>,
+) -> Result<AlbumPage, String> {
+    state
+        .provider
+        .innertube
+        .get_album_page(&album_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_playlist_tracks(
+    playlist_id: String,
+    state: State<'_, AppState>,
+) -> Result<ImportedPlaylist, String> {
+    state
+        .provider
+        .get_playlist(&playlist_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_radio_queue(
+    video_id: Option<String>,
+    playlist_id: Option<String>,
+    chip_params: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RadioResponse, String> {
+    Ok(state
+        .provider
+        .innertube
+        .get_radio(
+            video_id.as_deref(),
+            playlist_id.as_deref(),
+            chip_params.as_deref(),
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -171,31 +244,38 @@ async fn get_home_feed(state: State<'_, AppState>) -> Result<HomeFeed, String> {
     let recent = state.store.get_recent_tracks(8);
     let top = state.store.get_top_tracks(8);
 
-    let mut recommended = Vec::new();
-    let mut seen: HashSet<String> = recent.iter().map(|t| t.id.clone()).collect();
-    for t in &top {
-        seen.insert(t.id.clone());
-    }
+    let trending_fut = state.provider.innertube.get_home_trending();
+    let rec_fut = async {
+        let mut recommended = Vec::new();
+        let mut seen: HashSet<String> = recent.iter().map(|t| t.id.clone()).collect();
+        for t in &top {
+            seen.insert(t.id.clone());
+        }
 
-    for seed in top.iter().take(2) {
-        let rel = state.provider.innertube.fetch_related(&seed.id).await;
-        for track in rel {
-            if seen.insert(track.id.clone()) {
-                recommended.push(track);
-                if recommended.len() >= 15 {
-                    break;
+        for seed in top.iter().take(2) {
+            let rel = state.provider.innertube.fetch_related(&seed.id).await;
+            for track in rel {
+                if seen.insert(track.id.clone()) {
+                    recommended.push(track);
+                    if recommended.len() >= 15 {
+                        break;
+                    }
                 }
             }
+            if recommended.len() >= 15 {
+                break;
+            }
         }
-        if recommended.len() >= 15 {
-            break;
-        }
-    }
+        recommended
+    };
+
+    let (trending, recommended) = tokio::join!(trending_fut, rec_fut);
 
     Ok(HomeFeed {
         recent,
         top,
         recommended,
+        trending,
     })
 }
 
@@ -410,35 +490,36 @@ pub fn run() {
 
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response =
-                    if let Some(slice) = state.cache.read_range_async(&key, range_header.as_deref()).await {
-                        let status = if slice.is_partial { 206 } else { 200 };
-                        let mut resp = tauri::http::Response::builder()
-                            .status(status)
-                            .header("Content-Type", slice.mime_type)
-                            .header("Accept-Ranges", "bytes")
-                            .header("Content-Length", slice.data.len().to_string())
-                            .header("Access-Control-Allow-Origin", "*");
+                let response = if let Some(slice) =
+                    state.cache.read_range_async(&key, range_header.as_deref()).await
+                {
+                    let status = if slice.is_partial { 206 } else { 200 };
+                    let mut resp = tauri::http::Response::builder()
+                        .status(status)
+                        .header("Content-Type", slice.mime_type)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Content-Length", slice.data.len().to_string())
+                        .header("Access-Control-Allow-Origin", "*");
 
-                        if slice.is_partial {
-                            resp = resp.header(
-                                "Content-Range",
-                                format!("bytes {}-{}/{}", slice.start, slice.end, slice.total),
-                            );
-                        }
+                    if slice.is_partial {
+                        resp = resp.header(
+                            "Content-Range",
+                            format!("bytes {}-{}/{}", slice.start, slice.end, slice.total),
+                        );
+                    }
 
-                        resp.body(slice.data).unwrap_or_else(|_| {
-                            tauri::http::Response::builder()
-                                .status(500)
-                                .body(Vec::new())
-                                .unwrap()
-                        })
-                    } else {
+                    resp.body(slice.data).unwrap_or_else(|_| {
                         tauri::http::Response::builder()
-                            .status(404)
-                            .body(b"Track not available".to_vec())
+                            .status(500)
+                            .body(Vec::new())
                             .unwrap()
-                    };
+                    })
+                } else {
+                    tauri::http::Response::builder()
+                        .status(404)
+                        .body(b"Track not available".to_vec())
+                        .unwrap()
+                };
 
                 responder.respond(response);
             });
@@ -461,7 +542,6 @@ pub fn run() {
                 search_cache: RwLock::new(HashMap::new()),
             });
 
-            // Pre-warm InnerTube visitorData on startup so first song click is instant
             let warm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = warm_handle.state::<AppState>();
@@ -487,8 +567,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            search_music,
             search_songs,
             get_search_suggestions,
+            get_artist_page,
+            get_album_page,
+            get_playlist_tracks,
+            get_radio_queue,
             get_audio_stream,
             get_related_tracks,
             prefetch_track,

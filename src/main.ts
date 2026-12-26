@@ -4,16 +4,69 @@ import { check as checkDesktopUpdate, type Update } from "@tauri-apps/plugin-upd
 import { relaunch } from "@tauri-apps/plugin-process";
 
 type BitrateQuality = "low" | "normal";
-type ActiveTab = "home" | "liked" | "results" | "upnext" | "playlists";
+type ActiveView = "home" | "liked" | "results" | "upnext" | "playlists" | "artist" | "album";
 type RepeatMode = "off" | "all" | "one";
 
 interface Track {
   id: string;
   title: string;
   artist: string;
+  artistId?: string;
   thumbnail: string;
   durationSecs: number;
   plays?: string;
+}
+
+interface ArtistSummary {
+  id: string;
+  name: string;
+  subtitle: string;
+  thumbnail: string;
+}
+
+interface AlbumSummary {
+  id: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+}
+
+interface SearchResponse {
+  topArtist: ArtistSummary | null;
+  artists: ArtistSummary[];
+  songs: Track[];
+}
+
+interface ArtistPage {
+  id: string;
+  name: string;
+  subscribers: string;
+  thumbnail: string;
+  shufflePlaylistId: string | null;
+  radioPlaylistId: string | null;
+  topSongsPlaylistId: string | null;
+  topSongs: Track[];
+  albums: AlbumSummary[];
+  relatedArtists: ArtistSummary[];
+}
+
+interface AlbumPage {
+  id: string;
+  title: string;
+  artist: string;
+  year: string;
+  thumbnail: string;
+  tracks: Track[];
+}
+
+interface RadioChip {
+  label: string;
+  params: string;
+}
+
+interface RadioResponse {
+  tracks: Track[];
+  chips: RadioChip[];
 }
 
 interface AudioStreamInfo {
@@ -43,9 +96,16 @@ interface HomeFeed {
   recent: Track[];
   top: Track[];
   recommended: Track[];
+  trending: Track[];
 }
 
 interface SavedPlaylist {
+  id: string;
+  name: string;
+  tracks: Track[];
+}
+
+interface ImportedPlaylist {
   id: string;
   name: string;
   tracks: Track[];
@@ -72,6 +132,13 @@ interface ToggleLikeResult {
   tracks: Track[];
 }
 
+interface PlayOptions {
+  resetQueue?: boolean;
+  fromAutoplay?: boolean;
+}
+
+const VOLUME_STORAGE_KEY = "miotune_volume_slider";
+
 const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -81,19 +148,21 @@ const searchForm = document.getElementById("search-form") as HTMLFormElement;
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const suggestionsListEl = document.getElementById("suggestions-list") as HTMLDivElement;
 
+const navHomeBtn = document.getElementById("nav-home") as HTMLButtonElement;
+const navLikedBtn = document.getElementById("nav-liked") as HTMLButtonElement;
+const navUpNextBtn = document.getElementById("nav-upnext") as HTMLButtonElement;
+const navPlaylistsBtn = document.getElementById("nav-playlists") as HTMLButtonElement;
+const navResultsBtn = document.getElementById("nav-results") as HTMLButtonElement;
+
+const backBtn = document.getElementById("back-btn") as HTMLButtonElement;
 const updateBanner = document.getElementById("update-banner") as HTMLDivElement;
 const updateBannerText = document.getElementById("update-banner-text") as HTMLSpanElement;
 const updateActionBtn = document.getElementById("update-action-btn") as HTMLButtonElement;
 const updateDismissBtn = document.getElementById("update-dismiss-btn") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLDivElement;
 const listHeading = document.getElementById("list-heading") as HTMLHeadingElement;
+const radioChipsBar = document.getElementById("radio-chips-bar") as HTMLDivElement;
 const mainViewEl = document.getElementById("main-view") as HTMLDivElement;
-
-const tabHomeBtn = document.getElementById("tab-home") as HTMLButtonElement;
-const tabLikedBtn = document.getElementById("tab-liked") as HTMLButtonElement;
-const tabResultsBtn = document.getElementById("tab-results") as HTMLButtonElement;
-const tabUpNextBtn = document.getElementById("tab-upnext") as HTMLButtonElement;
-const tabPlaylistsBtn = document.getElementById("tab-playlists") as HTMLButtonElement;
 
 const likedToolbar = document.getElementById("liked-toolbar") as HTMLDivElement;
 const likedPlayAllBtn = document.getElementById("liked-play-all") as HTMLButtonElement;
@@ -133,7 +202,7 @@ const popoverSettingsBtn = document.getElementById("popover-settings-btn") as HT
 
 const npThumb = document.getElementById("np-thumb") as HTMLImageElement;
 const npTitle = document.getElementById("np-title") as HTMLDivElement;
-const npArtist = document.getElementById("np-artist") as HTMLDivElement;
+const npArtistBtn = document.getElementById("np-artist") as HTMLButtonElement;
 
 const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement;
 const settingsModal = document.getElementById("settings-modal") as HTMLDivElement;
@@ -147,15 +216,23 @@ const modalCancel = document.getElementById("modal-cancel") as HTMLButtonElement
 const modalSave = document.getElementById("modal-save") as HTMLButtonElement;
 
 let quality: BitrateQuality = "normal";
-let activeTab: ActiveTab = "home";
+let activeView: ActiveView = "home";
+const viewHistory: ActiveView[] = [];
 let repeatMode: RepeatMode = "off";
 let shuffleEnabled = false;
-let lastVolume = Number(volumeBar.value);
 
-let homeFeed: HomeFeed = { recent: [], top: [], recommended: [] };
+let homeFeed: HomeFeed = { recent: [], top: [], recommended: [], trending: [] };
 let likedTracks: Track[] = [];
-let searchResults: Track[] = [];
+let searchData: SearchResponse = { topArtist: null, artists: [], songs: [] };
+let activeArtistPage: ArtistPage | null = null;
+let artistShowingAllSongs = false;
+let activeAlbumPage: AlbumPage | null = null;
+
 let upNextQueue: Track[] = [];
+let radioChips: RadioChip[] = [];
+let activeRadioChipParams: string | null = null;
+let radioSeedVideoId: string | null = null;
+
 let playlists: SavedPlaylist[] = [];
 let playedHistory: Track[] = [];
 let currentTrack: Track | null = null;
@@ -171,7 +248,47 @@ let activeSuggestionIdx = -1;
 let suggestTimer: number | null = null;
 let suggestSeq = 0;
 
-audioEl.volume = lastVolume;
+// Perceptual cubic-like volume curve (human hearing is logarithmic, so linear HTML5
+// volume feels way too loud at 10-30%). Persisted in localStorage across restarts.
+function sliderToGain(sliderVal: number): number {
+  const clamped = Math.min(1, Math.max(0, sliderVal));
+  return Math.pow(clamped, 2.5);
+}
+
+function loadSavedSliderVolume(): number {
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 0.45;
+}
+
+let sliderVolume = loadSavedSliderVolume();
+let lastNonZeroSlider = sliderVolume > 0 ? sliderVolume : 0.45;
+
+function applySliderVolume(val: number, save = true): void {
+  const clamped = Math.min(1, Math.max(0, val));
+  sliderVolume = clamped;
+  if (clamped > 0) lastNonZeroSlider = clamped;
+  volumeBar.value = String(clamped);
+  audioEl.muted = clamped === 0;
+  audioEl.volume = sliderToGain(clamped);
+  updateVolumeIcon();
+  if (save) {
+    try {
+      localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
+    } catch {
+      // Non-fatal
+    }
+  }
+}
 
 function formatTime(totalSecs: number): string {
   if (!Number.isFinite(totalSecs) || totalSecs < 0) return "0:00";
@@ -193,9 +310,7 @@ function updateSeekFill(current: number, duration: number): void {
 function showStatus(message: string, isError = false): void {
   statusBanner.textContent = message;
   statusBanner.classList.remove("hidden", "error");
-  if (isError) {
-    statusBanner.classList.add("error");
-  }
+  if (isError) statusBanner.classList.add("error");
 }
 
 function hideStatus(): void {
@@ -217,7 +332,7 @@ function updateLikeButtonUi(): void {
 }
 
 function updateVolumeIcon(): void {
-  const muted = audioEl.muted || audioEl.volume === 0;
+  const muted = audioEl.muted || sliderVolume === 0;
   volIcon.innerHTML = muted
     ? '<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z" />'
     : '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />';
@@ -248,15 +363,38 @@ function shuffleArray<T>(arr: T[]): T[] {
   return copy;
 }
 
+// Shuffle only the top relevant tracks first so obscure deep-cuts don't hijack Up Next
+function smartShuffleTracks(tracks: Track[]): Track[] {
+  const head = shuffleArray(tracks.slice(0, 15));
+  const tail = shuffleArray(tracks.slice(15));
+  return head.concat(tail);
+}
+
+function navigateTo(view: ActiveView, pushHistory = true): void {
+  if (pushHistory && activeView !== view) {
+    viewHistory.push(activeView);
+    if (viewHistory.length > 20) viewHistory.shift();
+  }
+  activeView = view;
+  contentEl.scrollTop = 0;
+  renderView();
+}
+
+function navigateBack(): void {
+  const prev = viewHistory.pop() || "home";
+  activeView = prev;
+  contentEl.scrollTop = 0;
+  renderView();
+}
+
+backBtn.addEventListener("click", navigateBack);
+
 async function runUpdateCheck(manual = false): Promise<void> {
   if (!isTauriEnv()) {
     if (manual) updateStatusText.textContent = "Available inside installed app only";
     return;
   }
-
-  if (manual) {
-    updateStatusText.textContent = "Checking for updates...";
-  }
+  if (manual) updateStatusText.textContent = "Checking for updates...";
 
   try {
     const update = await checkDesktopUpdate();
@@ -272,7 +410,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
       return;
     }
   } catch {
-    // Fallback to GitHub Releases check (Android / unsigned builds)
+    // Fallback
   }
 
   try {
@@ -292,9 +430,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateStatusText.textContent = `You're up to date (v${info.currentVersion})`;
     }
   } catch (err) {
-    if (manual) {
-      updateStatusText.textContent = `Check failed: ${String(err)}`;
-    }
+    if (manual) updateStatusText.textContent = `Check failed: ${String(err)}`;
   }
 }
 
@@ -323,20 +459,12 @@ async function performPendingUpdate(): Promise<void> {
     const targetUrl =
       (isAndroid ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
       pendingReleaseUpdate.releaseUrl;
-    if (targetUrl) {
-      window.open(targetUrl, "_blank");
-    }
+    if (targetUrl) window.open(targetUrl, "_blank");
   }
 }
 
-updateDismissBtn.addEventListener("click", () => {
-  updateBanner.classList.add("hidden");
-});
-
-updateActionBtn.addEventListener("click", () => {
-  void performPendingUpdate();
-});
-
+updateDismissBtn.addEventListener("click", () => updateBanner.classList.add("hidden"));
+updateActionBtn.addEventListener("click", () => void performPendingUpdate());
 checkUpdateBtn.addEventListener("click", () => {
   if (pendingDesktopUpdate || pendingReleaseUpdate) {
     void performPendingUpdate();
@@ -351,10 +479,36 @@ function setPlayIcon(isPlaying: boolean): void {
     : '<path d="M8 5v14l11-7z" />';
 }
 
-function createTrackRow(track: Track, onClick?: () => void): HTMLButtonElement {
-  const row = document.createElement("button");
-  row.type = "button";
+async function openArtistPage(artistId: string): Promise<void> {
+  if (!artistId || !isTauriEnv()) return;
+  showStatus("Loading artist...");
+  try {
+    activeArtistPage = await invoke<ArtistPage>("get_artist_page", { artistId });
+    artistShowingAllSongs = false;
+    hideStatus();
+    navigateTo("artist");
+  } catch (err) {
+    showStatus(`Failed to load artist: ${String(err)}`, true);
+  }
+}
+
+async function openAlbumPage(albumId: string): Promise<void> {
+  if (!albumId || !isTauriEnv()) return;
+  showStatus("Loading album...");
+  try {
+    activeAlbumPage = await invoke<AlbumPage>("get_album_page", { albumId });
+    hideStatus();
+    navigateTo("album");
+  } catch (err) {
+    showStatus(`Failed to load album: ${String(err)}`, true);
+  }
+}
+
+function createTrackRow(track: Track, onClick?: () => void): HTMLDivElement {
+  const row = document.createElement("div");
   row.className = "track-row";
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
   if (currentTrack && currentTrack.id === track.id) {
     row.classList.add("playing");
   }
@@ -372,12 +526,26 @@ function createTrackRow(track: Track, onClick?: () => void): HTMLButtonElement {
   title.className = "track-title";
   title.textContent = track.title;
 
-  const artist = document.createElement("div");
-  artist.className = "track-artist";
-  artist.textContent = track.plays ? `${track.artist} • ${track.plays}` : track.artist;
+  const artistLine = document.createElement("div");
+  artistLine.className = "track-artist";
+  if (track.artistId) {
+    const artistSpan = document.createElement("span");
+    artistSpan.className = "artist-link";
+    artistSpan.textContent = track.artist;
+    artistSpan.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (track.artistId) void openArtistPage(track.artistId);
+    });
+    artistLine.appendChild(artistSpan);
+    if (track.plays) {
+      artistLine.appendChild(document.createTextNode(` • ${track.plays}`));
+    }
+  } else {
+    artistLine.textContent = track.plays ? `${track.artist} • ${track.plays}` : track.artist;
+  }
 
   info.appendChild(title);
-  info.appendChild(artist);
+  info.appendChild(artistLine);
 
   const dur = document.createElement("span");
   dur.className = "track-duration";
@@ -387,11 +555,16 @@ function createTrackRow(track: Track, onClick?: () => void): HTMLButtonElement {
   row.appendChild(info);
   row.appendChild(dur);
 
-  row.addEventListener("click", () => {
-    if (onClick) {
-      onClick();
-    } else {
-      void playTrack(track, { resetQueue: true });
+  const activate = () => {
+    if (onClick) onClick();
+    else void playTrack(track, { resetQueue: true });
+  };
+
+  row.addEventListener("click", activate);
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      activate();
     }
   });
 
@@ -405,42 +578,94 @@ function renderEmpty(icon: string, title: string, sub: string): void {
   mainViewEl.appendChild(empty);
 }
 
-function renderView(): void {
-  tabHomeBtn.classList.toggle("active", activeTab === "home");
-  tabLikedBtn.classList.toggle("active", activeTab === "liked");
-  tabResultsBtn.classList.toggle("active", activeTab === "results");
-  tabUpNextBtn.classList.toggle("active", activeTab === "upnext");
-  tabPlaylistsBtn.classList.toggle("active", activeTab === "playlists");
+function renderRadioChips(): void {
+  radioChipsBar.innerHTML = "";
+  if (activeView !== "upnext" || radioChips.length === 0) {
+    radioChipsBar.classList.add("hidden");
+    return;
+  }
 
-  likedToolbar.classList.toggle("hidden", activeTab !== "liked" || likedTracks.length === 0);
-  playlistImportBar.classList.toggle("hidden", activeTab !== "playlists");
+  for (const chip of radioChips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-btn";
+    if (
+      (activeRadioChipParams === null && chip.label.toLowerCase() === "all") ||
+      activeRadioChipParams === chip.params
+    ) {
+      btn.classList.add("active");
+    }
+    btn.textContent = chip.label;
+    btn.addEventListener("click", () => {
+      void applyRadioChip(chip);
+    });
+    radioChipsBar.appendChild(btn);
+  }
+  radioChipsBar.classList.remove("hidden");
+}
+
+async function applyRadioChip(chip: RadioChip): Promise<void> {
+  if (!radioSeedVideoId || !isTauriEnv()) return;
+  activeRadioChipParams = chip.label.toLowerCase() === "all" ? null : chip.params;
+  renderRadioChips();
+  showStatus(`Tuning Up Next to "${chip.label}"...`);
+  try {
+    const radio = await invoke<RadioResponse>("get_radio_queue", {
+      videoId: radioSeedVideoId,
+      playlistId: null,
+      chipParams: chip.params,
+    });
+    const seen = new Set<string>(recentPlayedIds);
+    if (currentTrack) seen.add(currentTrack.id);
+    let fresh = radio.tracks.filter((t) => !seen.has(t.id));
+    if (fresh.length === 0) {
+      fresh = radio.tracks.filter((t) => t.id !== currentTrack?.id);
+    }
+    upNextQueue = shuffleEnabled ? smartShuffleTracks(fresh) : fresh;
+    hideStatus();
+    renderView();
+    if (upNextQueue[0]) {
+      void invoke<boolean>("prefetch_track", { videoId: upNextQueue[0].id, quality }).catch(() => {});
+    }
+  } catch (err) {
+    showStatus(`Failed to update radio: ${String(err)}`, true);
+  }
+}
+
+function renderView(): void {
+  navHomeBtn.classList.toggle("active", activeView === "home");
+  navLikedBtn.classList.toggle("active", activeView === "liked");
+  navUpNextBtn.classList.toggle("active", activeView === "upnext");
+  navPlaylistsBtn.classList.toggle("active", activeView === "playlists");
+  navResultsBtn.classList.toggle("active", activeView === "results");
+  navResultsBtn.classList.toggle(
+    "hidden",
+    searchData.songs.length === 0 && !searchData.topArtist && activeView !== "results"
+  );
+
+  const showBack = activeView === "artist" || activeView === "album";
+  backBtn.classList.toggle("hidden", !showBack);
+
+  likedToolbar.classList.toggle("hidden", activeView !== "liked" || likedTracks.length === 0);
+  playlistImportBar.classList.toggle("hidden", activeView !== "playlists");
+  renderRadioChips();
 
   mainViewEl.innerHTML = "";
 
-  if (activeTab === "home") {
+  if (activeView === "home") {
     listHeading.textContent = "Home";
     const hasAny =
-      homeFeed.recommended.length > 0 ||
       homeFeed.top.length > 0 ||
-      homeFeed.recent.length > 0;
+      homeFeed.recommended.length > 0 ||
+      homeFeed.trending.length > 0;
 
     if (!hasAny) {
       renderEmpty(
         "♪",
         "Audio-only. Zero clutter.",
-        "Search and play a few songs to unlock local recommendations tailored to your listening."
+        "Search a song or artist above to start listening."
       );
       return;
-    }
-
-    if (homeFeed.recommended.length > 0) {
-      const h = document.createElement("div");
-      h.className = "sub-heading";
-      h.textContent = "Recommended For You";
-      mainViewEl.appendChild(h);
-      for (const t of homeFeed.recommended) {
-        mainViewEl.appendChild(createTrackRow(t));
-      }
     }
 
     if (homeFeed.top.length > 0) {
@@ -448,14 +673,37 @@ function renderView(): void {
       h.className = "sub-heading";
       h.textContent = "Listen Again";
       mainViewEl.appendChild(h);
-      for (const t of homeFeed.top) {
-        mainViewEl.appendChild(createTrackRow(t));
-      }
+      const list = document.createElement("div");
+      list.className = "track-list";
+      for (const t of homeFeed.top) list.appendChild(createTrackRow(t));
+      mainViewEl.appendChild(list);
+    }
+
+    if (homeFeed.recommended.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Recommended For You";
+      mainViewEl.appendChild(h);
+      const list = document.createElement("div");
+      list.className = "track-list";
+      for (const t of homeFeed.recommended) list.appendChild(createTrackRow(t));
+      mainViewEl.appendChild(list);
+    }
+
+    if (homeFeed.trending.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Trending in Thailand";
+      mainViewEl.appendChild(h);
+      const list = document.createElement("div");
+      list.className = "track-list";
+      for (const t of homeFeed.trending) list.appendChild(createTrackRow(t));
+      mainViewEl.appendChild(list);
     }
     return;
   }
 
-  if (activeTab === "liked") {
+  if (activeView === "liked") {
     listHeading.textContent = `Liked Songs (${likedTracks.length})`;
     if (likedTracks.length === 0) {
       renderEmpty(
@@ -465,8 +713,10 @@ function renderView(): void {
       );
       return;
     }
+    const list = document.createElement("div");
+    list.className = "track-list";
     likedTracks.forEach((t, idx) => {
-      mainViewEl.appendChild(
+      list.appendChild(
         createTrackRow(t, () => {
           const rest = likedTracks.slice(idx + 1);
           upNextQueue = shuffleEnabled ? shuffleArray(rest) : rest;
@@ -474,40 +724,279 @@ function renderView(): void {
         })
       );
     });
+    mainViewEl.appendChild(list);
     return;
   }
 
-  if (activeTab === "results") {
+  if (activeView === "results") {
     listHeading.textContent =
-      searchResults.length > 0 ? `Results (${searchResults.length})` : "Search Music";
-    if (searchResults.length === 0) {
+      searchData.songs.length > 0 ? `Search Results` : "Search Music";
+
+    if (!searchData.topArtist && searchData.songs.length === 0) {
       renderEmpty("⌕", "No search results yet", "Type a song or artist in the search bar above.");
       return;
     }
-    for (const t of searchResults) {
-      mainViewEl.appendChild(createTrackRow(t, () => void playTrack(t, { resetQueue: true })));
+
+    if (searchData.topArtist) {
+      const artist = searchData.topArtist;
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Top Result";
+      mainViewEl.appendChild(h);
+
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "top-artist-card";
+      card.innerHTML = `<img class="top-artist-avatar" src="${artist.thumbnail}" alt="" /><div><div class="top-artist-name"></div><div class="top-artist-sub"></div></div>`;
+      (card.querySelector(".top-artist-name") as HTMLDivElement).textContent = artist.name;
+      (card.querySelector(".top-artist-sub") as HTMLDivElement).textContent =
+        artist.subtitle || "Artist";
+      card.addEventListener("click", () => void openArtistPage(artist.id));
+      mainViewEl.appendChild(card);
+    }
+
+    if (searchData.songs.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = `Songs (${searchData.songs.length})`;
+      mainViewEl.appendChild(h);
+
+      const list = document.createElement("div");
+      list.className = "track-list";
+      for (const t of searchData.songs) {
+        list.appendChild(createTrackRow(t, () => void playTrack(t, { resetQueue: true })));
+      }
+      mainViewEl.appendChild(list);
     }
     return;
   }
 
-  if (activeTab === "upnext") {
+  if (activeView === "artist" && activeArtistPage) {
+    const artist = activeArtistPage;
+    listHeading.textContent = artist.name;
+
+    const hero = document.createElement("div");
+    hero.className = "hero-banner";
+    const img = document.createElement("img");
+    img.className = "hero-img circle";
+    img.src = artist.thumbnail || "";
+    img.alt = "";
+
+    const meta = document.createElement("div");
+    meta.className = "hero-meta";
+    const title = document.createElement("div");
+    title.className = "hero-title";
+    title.textContent = artist.name;
+    const sub = document.createElement("div");
+    sub.className = "hero-sub";
+    sub.textContent = artist.subscribers ? `${artist.subscribers} subscribers` : "Artist";
+
+    const actions = document.createElement("div");
+    actions.className = "hero-actions";
+
+    const shufflePlayBtn = document.createElement("button");
+    shufflePlayBtn.type = "button";
+    shufflePlayBtn.className = "pill-btn active";
+    shufflePlayBtn.textContent = "Shuffle";
+    shufflePlayBtn.addEventListener("click", () => void playArtistRadio(artist, true));
+
+    const mixBtn = document.createElement("button");
+    mixBtn.type = "button";
+    mixBtn.className = "pill-btn outline";
+    mixBtn.textContent = "Mix";
+    mixBtn.addEventListener("click", () => void playArtistRadio(artist, false));
+
+    actions.appendChild(shufflePlayBtn);
+    actions.appendChild(mixBtn);
+    meta.appendChild(title);
+    meta.appendChild(sub);
+    meta.appendChild(actions);
+    hero.appendChild(img);
+    hero.appendChild(meta);
+    mainViewEl.appendChild(hero);
+
+    if (artist.topSongs.length > 0) {
+      const rowHead = document.createElement("div");
+      rowHead.className = "sub-heading-row";
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Top songs";
+      rowHead.appendChild(h);
+
+      if (artist.topSongsPlaylistId && !artistShowingAllSongs) {
+        const showAll = document.createElement("button");
+        showAll.type = "button";
+        showAll.className = "pill-btn outline";
+        showAll.textContent = "Show all";
+        showAll.addEventListener("click", async () => {
+          if (!artist.topSongsPlaylistId) return;
+          showStatus("Loading all top songs...");
+          try {
+            const pl = await invoke<ImportedPlaylist>("get_playlist_tracks", {
+              playlistId: artist.topSongsPlaylistId,
+            });
+            if (pl.tracks.length > 0) {
+              artist.topSongs = pl.tracks;
+              artistShowingAllSongs = true;
+              renderView();
+            }
+            hideStatus();
+          } catch (err) {
+            showStatus(`Failed to load all songs: ${String(err)}`, true);
+          }
+        });
+        rowHead.appendChild(showAll);
+      }
+
+      mainViewEl.appendChild(rowHead);
+
+      const list = document.createElement("div");
+      list.className = "track-list";
+      artist.topSongs.forEach((t, idx) => {
+        list.appendChild(
+          createTrackRow(t, () => {
+            upNextQueue = artist.topSongs.slice(idx + 1);
+            void playTrack(t, { resetQueue: false });
+          })
+        );
+      });
+      mainViewEl.appendChild(list);
+    }
+
+    if (artist.albums.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Albums & Singles";
+      mainViewEl.appendChild(h);
+
+      const grid = document.createElement("div");
+      grid.className = "card-grid";
+      for (const alb of artist.albums) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "media-card";
+        card.innerHTML = `<img class="media-card-img" src="${alb.thumbnail}" alt="" loading="lazy" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
+        (card.querySelector(".media-card-title") as HTMLDivElement).textContent = alb.title;
+        (card.querySelector(".media-card-sub") as HTMLDivElement).textContent = alb.subtitle;
+        card.addEventListener("click", () => void openAlbumPage(alb.id));
+        grid.appendChild(card);
+      }
+      mainViewEl.appendChild(grid);
+    }
+
+    if (artist.relatedArtists.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Fans might also like";
+      mainViewEl.appendChild(h);
+
+      const grid = document.createElement("div");
+      grid.className = "card-grid";
+      for (const rel of artist.relatedArtists) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "media-card";
+        card.innerHTML = `<img class="media-card-img circle" src="${rel.thumbnail}" alt="" loading="lazy" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
+        (card.querySelector(".media-card-title") as HTMLDivElement).textContent = rel.name;
+        (card.querySelector(".media-card-sub") as HTMLDivElement).textContent = rel.subtitle;
+        card.addEventListener("click", () => void openArtistPage(rel.id));
+        grid.appendChild(card);
+      }
+      mainViewEl.appendChild(grid);
+    }
+    return;
+  }
+
+  if (activeView === "album" && activeAlbumPage) {
+    const alb = activeAlbumPage;
+    listHeading.textContent = alb.title;
+
+    const hero = document.createElement("div");
+    hero.className = "hero-banner";
+    const img = document.createElement("img");
+    img.className = "hero-img";
+    img.src = alb.thumbnail || "";
+    img.alt = "";
+
+    const meta = document.createElement("div");
+    meta.className = "hero-meta";
+    const title = document.createElement("div");
+    title.className = "hero-title";
+    title.textContent = alb.title;
+    const sub = document.createElement("div");
+    sub.className = "hero-sub";
+    sub.textContent = alb.year
+      ? `${alb.artist} • ${alb.year} • ${alb.tracks.length} songs`
+      : `${alb.artist} • ${alb.tracks.length} songs`;
+
+    const actions = document.createElement("div");
+    actions.className = "hero-actions";
+
+    const playBtnEl = document.createElement("button");
+    playBtnEl.type = "button";
+    playBtnEl.className = "pill-btn active";
+    playBtnEl.textContent = "Play All";
+    playBtnEl.addEventListener("click", () => {
+      if (alb.tracks.length === 0) return;
+      upNextQueue = alb.tracks.slice(1);
+      void playTrack(alb.tracks[0], { resetQueue: false });
+    });
+
+    const shufBtnEl = document.createElement("button");
+    shufBtnEl.type = "button";
+    shufBtnEl.className = "pill-btn outline";
+    shufBtnEl.textContent = "Shuffle";
+    shufBtnEl.addEventListener("click", () => {
+      if (alb.tracks.length === 0) return;
+      const list = shuffleArray(alb.tracks);
+      upNextQueue = list.slice(1);
+      void playTrack(list[0], { resetQueue: false });
+    });
+
+    actions.appendChild(playBtnEl);
+    actions.appendChild(shufBtnEl);
+    meta.appendChild(title);
+    meta.appendChild(sub);
+    meta.appendChild(actions);
+    hero.appendChild(img);
+    hero.appendChild(meta);
+    mainViewEl.appendChild(hero);
+
+    const list = document.createElement("div");
+    list.className = "track-list";
+    alb.tracks.forEach((t, idx) => {
+      list.appendChild(
+        createTrackRow(t, () => {
+          upNextQueue = alb.tracks.slice(idx + 1);
+          void playTrack(t, { resetQueue: false });
+        })
+      );
+    });
+    mainViewEl.appendChild(list);
+    return;
+  }
+
+  if (activeView === "upnext") {
     listHeading.textContent = `Up Next (${upNextQueue.length})`;
     if (upNextQueue.length === 0) {
-      renderEmpty("≡", "Up Next is empty", "Play any song to populate related Radio tracks automatically.");
+      renderEmpty("≡", "Up Next is empty", "Play any song to populate Radio tracks automatically.");
       return;
     }
+    const list = document.createElement("div");
+    list.className = "track-list";
     upNextQueue.forEach((t, idx) => {
-      mainViewEl.appendChild(
+      list.appendChild(
         createTrackRow(t, () => {
           upNextQueue = upNextQueue.slice(idx + 1);
           void playTrack(t, { resetQueue: false });
         })
       );
     });
+    mainViewEl.appendChild(list);
     return;
   }
 
-  if (activeTab === "playlists") {
+  if (activeView === "playlists") {
     listHeading.textContent = `Playlists (${playlists.length})`;
     if (playlists.length === 0) {
       renderEmpty(
@@ -544,8 +1033,8 @@ function renderView(): void {
         if (pl.tracks.length === 0) return;
         const list = shuffleEnabled ? shuffleArray(pl.tracks) : pl.tracks;
         upNextQueue = list.slice(1);
-        activeTab = "upnext";
-        void playTrack(list[0]);
+        navigateTo("upnext");
+        void playTrack(list[0], { resetQueue: false });
       });
 
       const delBtn = document.createElement("button");
@@ -555,9 +1044,7 @@ function renderView(): void {
       delBtn.addEventListener("click", async () => {
         if (!isTauriEnv()) return;
         try {
-          playlists = await invoke<SavedPlaylist[]>("delete_playlist", {
-            playlistId: pl.id,
-          });
+          playlists = await invoke<SavedPlaylist[]>("delete_playlist", { playlistId: pl.id });
           renderView();
         } catch (err) {
           showStatus(`Delete failed: ${String(err)}`, true);
@@ -574,13 +1061,45 @@ function renderView(): void {
   }
 }
 
+async function playArtistRadio(artist: ArtistPage, doShuffle: boolean): Promise<void> {
+  const pid = doShuffle
+    ? artist.shufflePlaylistId || artist.radioPlaylistId
+    : artist.radioPlaylistId || artist.shufflePlaylistId;
+
+  if (pid && isTauriEnv()) {
+    showStatus(`Starting ${artist.name} ${doShuffle ? "Shuffle" : "Mix"}...`);
+    try {
+      const radio = await invoke<RadioResponse>("get_radio_queue", {
+        videoId: null,
+        playlistId: pid,
+        chipParams: null,
+      });
+      if (radio.tracks.length > 0) {
+        radioChips = radio.chips;
+        activeRadioChipParams = null;
+        const tracks = doShuffle ? smartShuffleTracks(radio.tracks) : radio.tracks;
+        upNextQueue = tracks.slice(1);
+        hideStatus();
+        await playTrack(tracks[0], { resetQueue: false });
+        return;
+      }
+    } catch {
+      // Fallback to artist topSongs below
+    }
+  }
+
+  if (artist.topSongs.length > 0) {
+    const tracks = doShuffle ? shuffleArray(artist.topSongs) : artist.topSongs;
+    upNextQueue = tracks.slice(1);
+    void playTrack(tracks[0], { resetQueue: false });
+  }
+}
+
 async function refreshHomeFeed(): Promise<void> {
   if (!isTauriEnv()) return;
   try {
     homeFeed = await invoke<HomeFeed>("get_home_feed");
-    if (activeTab === "home") {
-      renderView();
-    }
+    if (activeView === "home") renderView();
   } catch {
     // Non-fatal
   }
@@ -591,9 +1110,7 @@ async function refreshLiked(): Promise<void> {
   try {
     likedTracks = await invoke<Track[]>("list_liked_tracks");
     updateLikeButtonUi();
-    if (activeTab === "liked") {
-      renderView();
-    }
+    if (activeView === "liked") renderView();
   } catch {
     // Non-fatal
   }
@@ -603,9 +1120,7 @@ async function refreshPlaylists(): Promise<void> {
   if (!isTauriEnv()) return;
   try {
     playlists = await invoke<SavedPlaylist[]>("list_playlists");
-    if (activeTab === "playlists") {
-      renderView();
-    }
+    if (activeView === "playlists") renderView();
   } catch {
     // Non-fatal
   }
@@ -622,12 +1137,11 @@ async function handleSearch(query: string): Promise<void> {
 
   showStatus(`Searching "${trimmed}"...`);
   try {
-    const results = await invoke<Track[]>("search_songs", { query: trimmed });
-    searchResults = results;
-    activeTab = "results";
-    renderView();
-    if (results.length === 0) {
-      showStatus("No songs found. Try another query.");
+    const results = await invoke<SearchResponse>("search_music", { query: trimmed });
+    searchData = results;
+    navigateTo("results");
+    if (!results.topArtist && results.songs.length === 0) {
+      showStatus("No songs or artists found. Try another query.");
     } else {
       hideStatus();
     }
@@ -636,18 +1150,17 @@ async function handleSearch(query: string): Promise<void> {
   }
 }
 
-interface PlayOptions {
-  resetQueue?: boolean;
-  fromAutoplay?: boolean;
-}
-
 function rememberPlayedId(id: string): void {
   if (!recentPlayedIds.includes(id)) {
     recentPlayedIds.push(id);
-    if (recentPlayedIds.length > 80) {
-      recentPlayedIds.shift();
-    }
+    if (recentPlayedIds.length > 80) recentPlayedIds.shift();
   }
+}
+
+function updateNowPlayingArtistBtn(artistName: string, artistId?: string): void {
+  npArtistBtn.textContent = artistName;
+  npArtistBtn.classList.toggle("clickable", Boolean(artistId));
+  npArtistBtn.onclick = artistId ? () => void openArtistPage(artistId) : null;
 }
 
 async function playTrack(track: Track, options: PlayOptions = {}): Promise<void> {
@@ -660,6 +1173,9 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
   if (resetQueue) {
     upNextQueue = [];
+    radioChips = [];
+    activeRadioChipParams = null;
+    radioSeedVideoId = track.id;
   }
   if (!fromAutoplay) {
     consecutiveErrors = 0;
@@ -667,9 +1183,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
   if (currentTrack && currentTrack.id !== track.id) {
     playedHistory.push(currentTrack);
-    if (playedHistory.length > 50) {
-      playedHistory.shift();
-    }
+    if (playedHistory.length > 50) playedHistory.shift();
   }
   rememberPlayedId(track.id);
 
@@ -677,7 +1191,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
   currentTrack = track;
   npTitle.textContent = track.title;
-  npArtist.textContent = `Starting (${quality === "low" ? "Low" : "128k"})...`;
+  updateNowPlayingArtistBtn(`Starting (${quality === "low" ? "Low" : "128k"})...`);
   if (track.thumbnail) {
     npThumb.src = track.thumbnail;
     npThumb.classList.remove("hidden");
@@ -692,15 +1206,17 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
       quality,
     });
 
-    if (reqSeq !== playRequestSeq) {
-      return;
-    }
+    if (reqSeq !== playRequestSeq) return;
 
     consecutiveErrors = 0;
     const { selection, playbackUrl, cached } = payload;
+    // Preserve artistId from search/artist row if player response didn't carry a UC channelId
+    if (!selection.track.artistId && track.artistId) {
+      selection.track.artistId = track.artistId;
+    }
     currentTrack = selection.track;
     npTitle.textContent = selection.track.title;
-    npArtist.textContent = selection.track.artist;
+    updateNowPlayingArtistBtn(selection.track.artist, selection.track.artistId);
     if (selection.track.thumbnail) {
       npThumb.src = selection.track.thumbnail;
       npThumb.classList.remove("hidden");
@@ -721,57 +1237,76 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     hideStatus();
     renderView();
 
-    void populateUpNextAndPrefetch(selection.track.id, selection.related);
+    void populateUpNextAndPrefetch(selection.track.id);
   } catch (err) {
     if (reqSeq !== playRequestSeq) return;
-    npArtist.textContent = "Playback failed";
+    updateNowPlayingArtistBtn("Playback failed");
     setPlayIcon(false);
     showStatus(`Stream error: ${String(err)}`, true);
 
     if (fromAutoplay && consecutiveErrors < 3 && upNextQueue.length > 0) {
       consecutiveErrors += 1;
-      showStatus(`Skipped unavailable track (${String(err)}). Playing next...`, false);
+      showStatus(`Skipped unavailable track. Playing next...`, false);
       void playNext(true);
     }
   }
 }
 
-async function populateUpNextAndPrefetch(
-  videoId: string,
-  initialRelated: Track[]
-): Promise<void> {
-  let related = initialRelated;
-  if (related.length === 0 && upNextQueue.length < 6) {
+async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
+  if (upNextQueue.length < 6) {
     try {
-      related = await invoke<Track[]>("get_related_tracks", { videoId });
-    } catch {
-      related = [];
-    }
-  }
+      const radio = await invoke<RadioResponse>("get_radio_queue", {
+        videoId,
+        playlistId: null,
+        chipParams: activeRadioChipParams,
+      });
 
-  if (related.length > 0 && upNextQueue.length < 6) {
-    const seen = new Set<string>(recentPlayedIds);
-    seen.add(videoId);
-    for (const existing of upNextQueue) {
-      seen.add(existing.id);
-    }
-    let additions = related.filter((t) => !seen.has(t.id));
-    if (shuffleEnabled) {
-      additions = shuffleArray(additions);
-    }
-    upNextQueue = upNextQueue.concat(additions);
-    if (activeTab === "upnext") {
-      renderView();
+      if (radio.chips.length > 0) {
+        radioChips = radio.chips;
+        radioSeedVideoId = videoId;
+      }
+
+      // If no chip was manually chosen and a "Popular" chip exists, use Popular tracks
+      // on initial queue build so autoplay stays on well-known, matching-genre songs!
+      let tracksToUse = radio.tracks;
+      if (!activeRadioChipParams && upNextQueue.length === 0) {
+        const popularChip = radio.chips.find((c) => c.label.toLowerCase() === "popular");
+        if (popularChip) {
+          try {
+            const popRadio = await invoke<RadioResponse>("get_radio_queue", {
+              videoId,
+              playlistId: null,
+              chipParams: popularChip.params,
+            });
+            if (popRadio.tracks.length > 0) {
+              tracksToUse = popRadio.tracks;
+              activeRadioChipParams = popularChip.params;
+            }
+          } catch {
+            // Keep default radio tracks
+          }
+        }
+      }
+
+      const seen = new Set<string>(recentPlayedIds);
+      seen.add(videoId);
+      for (const existing of upNextQueue) seen.add(existing.id);
+
+      let additions = tracksToUse.filter((t) => !seen.has(t.id));
+      if (shuffleEnabled) {
+        additions = smartShuffleTracks(additions);
+      }
+      upNextQueue = upNextQueue.concat(additions);
+      if (activeView === "upnext") renderView();
+    } catch {
+      // Non-fatal
     }
   }
 
   const nextTrack = upNextQueue[0];
   if (nextTrack) {
     try {
-      await invoke<boolean>("prefetch_track", {
-        videoId: nextTrack.id,
-        quality,
-      });
+      await invoke<boolean>("prefetch_track", { videoId: nextTrack.id, quality });
     } catch {
       // Non-fatal
     }
@@ -780,11 +1315,8 @@ async function populateUpNextAndPrefetch(
 
 function togglePlay(): void {
   if (!audioEl.src) return;
-  if (audioEl.paused) {
-    void audioEl.play();
-  } else {
-    audioEl.pause();
-  }
+  if (audioEl.paused) void audioEl.play();
+  else audioEl.pause();
 }
 
 async function playNext(fromEnded = false): Promise<void> {
@@ -796,18 +1328,19 @@ async function playNext(fromEnded = false): Promise<void> {
 
   let next = upNextQueue.shift();
 
-  // If queue ran dry, dynamically pull fresh YouTube Music Radio tracks for endless playback
   if (!next && currentTrack && isTauriEnv()) {
     try {
-      const radio = await invoke<Track[]>("get_related_tracks", {
+      const radio = await invoke<RadioResponse>("get_radio_queue", {
         videoId: currentTrack.id,
+        playlistId: null,
+        chipParams: activeRadioChipParams,
       });
       const seen = new Set<string>(recentPlayedIds);
       seen.add(currentTrack.id);
-      const fresh = radio.filter((t) => !seen.has(t.id));
-      const pool = fresh.length > 0 ? fresh : radio.filter((t) => t.id !== currentTrack?.id);
+      const fresh = radio.tracks.filter((t) => !seen.has(t.id));
+      const pool = fresh.length > 0 ? fresh : radio.tracks.filter((t) => t.id !== currentTrack?.id);
       if (pool.length > 0) {
-        const ordered = shuffleEnabled ? shuffleArray(pool) : pool;
+        const ordered = shuffleEnabled ? smartShuffleTracks(pool) : pool;
         next = ordered[0];
         upNextQueue = ordered.slice(1);
       }
@@ -826,9 +1359,7 @@ async function playNext(fromEnded = false): Promise<void> {
 
   if (repeatMode === "all" && playedHistory.length > 0) {
     const first = playedHistory.shift();
-    if (first) {
-      await playTrack(first, { resetQueue: false, fromAutoplay: fromEnded });
-    }
+    if (first) await playTrack(first, { resetQueue: false, fromAutoplay: fromEnded });
   }
 }
 
@@ -838,18 +1369,11 @@ function playPrev(): void {
     return;
   }
   const prev = playedHistory.pop();
-  if (prev) {
-    void playTrack(prev, { resetQueue: false });
-  }
+  if (prev) void playTrack(prev, { resetQueue: false });
 }
 
 function adjustVolume(delta: number): void {
-  audioEl.muted = false;
-  const next = Math.min(1, Math.max(0, audioEl.volume + delta));
-  audioEl.volume = next;
-  lastVolume = next > 0 ? next : lastVolume;
-  volumeBar.value = String(next);
-  updateVolumeIcon();
+  applySliderVolume(sliderVolume + delta);
 }
 
 function setBitrate(nextQuality: BitrateQuality): void {
@@ -876,9 +1400,7 @@ function renderSuggestions(): void {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "suggestion-item";
-    if (idx === activeSuggestionIdx) {
-      btn.classList.add("active");
-    }
+    if (idx === activeSuggestionIdx) btn.classList.add("active");
     btn.innerHTML =
       '<svg class="suggestion-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>';
     const span = document.createElement("span");
@@ -919,26 +1441,32 @@ async function fetchSuggestions(input: string): Promise<void> {
 
 function goHome(): void {
   hideSuggestions();
-  activeTab = "home";
-  renderView();
-  contentEl.scrollTop = 0;
+  viewHistory.length = 0;
+  navigateTo("home", false);
   void refreshHomeFeed();
 }
 
 brandBtn.addEventListener("click", goHome);
+navHomeBtn.addEventListener("click", goHome);
+navLikedBtn.addEventListener("click", () => {
+  navigateTo("liked");
+  void refreshLiked();
+});
+navUpNextBtn.addEventListener("click", () => navigateTo("upnext"));
+navPlaylistsBtn.addEventListener("click", () => {
+  navigateTo("playlists");
+  void refreshPlaylists();
+});
+navResultsBtn.addEventListener("click", () => navigateTo("results"));
 
 searchInput.addEventListener("input", () => {
-  if (suggestTimer !== null) {
-    window.clearTimeout(suggestTimer);
-  }
+  if (suggestTimer !== null) window.clearTimeout(suggestTimer);
   const val = searchInput.value;
   if (!val.trim()) {
     hideSuggestions();
     return;
   }
-  suggestTimer = window.setTimeout(() => {
-    void fetchSuggestions(val);
-  }, 120);
+  suggestTimer = window.setTimeout(() => void fetchSuggestions(val), 120);
 });
 
 searchInput.addEventListener("keydown", (e) => {
@@ -960,38 +1488,12 @@ searchInput.addEventListener("keydown", (e) => {
   }
 });
 
-searchInput.addEventListener("blur", () => {
-  window.setTimeout(hideSuggestions, 120);
-});
+searchInput.addEventListener("blur", () => window.setTimeout(hideSuggestions, 120));
 
 searchForm.addEventListener("submit", (e) => {
   e.preventDefault();
   hideSuggestions();
   void handleSearch(searchInput.value);
-});
-
-tabHomeBtn.addEventListener("click", goHome);
-
-tabLikedBtn.addEventListener("click", () => {
-  activeTab = "liked";
-  renderView();
-  void refreshLiked();
-});
-
-tabResultsBtn.addEventListener("click", () => {
-  activeTab = "results";
-  renderView();
-});
-
-tabUpNextBtn.addEventListener("click", () => {
-  activeTab = "upnext";
-  renderView();
-});
-
-tabPlaylistsBtn.addEventListener("click", () => {
-  activeTab = "playlists";
-  renderView();
-  void refreshPlaylists();
 });
 
 likedPlayAllBtn.addEventListener("click", () => {
@@ -1032,8 +1534,8 @@ shuffleBtn.addEventListener("click", () => {
   shuffleEnabled = !shuffleEnabled;
   shuffleBtn.classList.toggle("active", shuffleEnabled);
   if (shuffleEnabled && upNextQueue.length > 1) {
-    upNextQueue = shuffleArray(upNextQueue);
-    if (activeTab === "upnext") renderView();
+    upNextQueue = smartShuffleTracks(upNextQueue);
+    if (activeView === "upnext") renderView();
   }
 });
 
@@ -1044,9 +1546,7 @@ repeatBtn.addEventListener("click", () => {
 
 playBtn.addEventListener("click", togglePlay);
 prevBtn.addEventListener("click", playPrev);
-nextBtn.addEventListener("click", () => {
-  void playNext(false);
-});
+nextBtn.addEventListener("click", () => void playNext(false));
 
 likeBtn.addEventListener("click", async () => {
   if (!currentTrack) return;
@@ -1056,41 +1556,31 @@ likeBtn.addEventListener("click", async () => {
       ? likedTracks.filter((t) => t.id !== currentTrack?.id)
       : [currentTrack, ...likedTracks];
     updateLikeButtonUi();
-    if (activeTab === "liked") renderView();
+    if (activeView === "liked") renderView();
     return;
   }
 
   try {
-    const res = await invoke<ToggleLikeResult>("toggle_like_track", {
-      track: currentTrack,
-    });
+    const res = await invoke<ToggleLikeResult>("toggle_like_track", { track: currentTrack });
     likedTracks = res.tracks;
     updateLikeButtonUi();
-    if (activeTab === "liked") renderView();
+    if (activeView === "liked") renderView();
   } catch (err) {
     showStatus(`Like failed: ${String(err)}`, true);
   }
 });
 
 muteBtn.addEventListener("click", () => {
-  if (audioEl.muted || audioEl.volume === 0) {
-    audioEl.muted = false;
-    audioEl.volume = lastVolume > 0 ? lastVolume : 0.8;
-    volumeBar.value = String(audioEl.volume);
+  if (audioEl.muted || sliderVolume === 0) {
+    applySliderVolume(lastNonZeroSlider > 0 ? lastNonZeroSlider : 0.45);
   } else {
-    lastVolume = audioEl.volume;
-    audioEl.muted = true;
-    volumeBar.value = "0";
+    lastNonZeroSlider = sliderVolume;
+    applySliderVolume(0, false);
   }
-  updateVolumeIcon();
 });
 
 volumeBar.addEventListener("input", () => {
-  const val = Number(volumeBar.value);
-  audioEl.muted = val === 0;
-  audioEl.volume = val;
-  if (val > 0) lastVolume = val;
-  updateVolumeIcon();
+  applySliderVolume(Number(volumeBar.value));
 });
 
 moreBtn.addEventListener("click", (e) => {
@@ -1098,14 +1588,11 @@ moreBtn.addEventListener("click", (e) => {
   morePopover.classList.toggle("hidden");
 });
 
-document.addEventListener("click", () => {
-  morePopover.classList.add("hidden");
-});
+document.addEventListener("click", () => morePopover.classList.add("hidden"));
 
 popoverLikedBtn.addEventListener("click", () => {
   morePopover.classList.add("hidden");
-  activeTab = "liked";
-  renderView();
+  navigateTo("liked");
   void refreshLiked();
 });
 
@@ -1116,9 +1603,7 @@ popoverSettingsBtn.addEventListener("click", () => {
 
 audioEl.addEventListener("play", () => setPlayIcon(true));
 audioEl.addEventListener("pause", () => setPlayIcon(false));
-audioEl.addEventListener("ended", () => {
-  void playNext(true);
-});
+audioEl.addEventListener("ended", () => void playNext(true));
 
 audioEl.addEventListener("timeupdate", () => {
   if (isSeeking) return;
@@ -1167,9 +1652,7 @@ function closeSettingsModal(): void {
   settingsModal.classList.add("hidden");
 }
 
-settingsBtn.addEventListener("click", () => {
-  void openSettingsModal();
-});
+settingsBtn.addEventListener("click", () => void openSettingsModal());
 modalClose.addEventListener("click", closeSettingsModal);
 modalCancel.addEventListener("click", closeSettingsModal);
 
@@ -1217,10 +1700,10 @@ if (isTauriEnv()) {
         playPrev();
         break;
       case "vol-up":
-        adjustVolume(0.08);
+        adjustVolume(0.06);
         break;
       case "vol-down":
-        adjustVolume(-0.08);
+        adjustVolume(-0.06);
         break;
     }
   });
@@ -1232,7 +1715,7 @@ if (isTauriEnv()) {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
 
+applySliderVolume(sliderVolume, false);
 updateRepeatUi();
-updateVolumeIcon();
 updateLikeButtonUi();
 renderView();

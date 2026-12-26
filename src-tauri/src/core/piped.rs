@@ -161,6 +161,7 @@ impl MusicProvider for PipedClient {
             id: trimmed.to_string(),
             title: resp.title.unwrap_or_else(|| "Unknown Title".to_string()),
             artist: resp.uploader.unwrap_or_else(|| "Unknown Artist".to_string()),
+            artist_id: None,
             thumbnail: resp.thumbnail_url.unwrap_or_default(),
             duration_secs: resp.duration.unwrap_or(0),
             plays: None,
@@ -250,6 +251,7 @@ impl PipedSearchItem {
             artist: self
                 .uploader_name
                 .unwrap_or_else(|| "Unknown Artist".to_string()),
+            artist_id: None,
             thumbnail: self.thumbnail,
             duration_secs: self.duration.unwrap_or(0).max(0),
             plays: None,
