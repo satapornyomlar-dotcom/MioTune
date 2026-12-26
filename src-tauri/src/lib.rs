@@ -400,6 +400,16 @@ async fn clear_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
 }
 
 #[tauri::command]
+async fn invalidate_cached_track(
+    video_id: String,
+    quality: BitrateQuality,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.cache.evict_key(&video_id, quality);
+    Ok(())
+}
+
+#[tauri::command]
 async fn check_release_update() -> Result<ReleaseUpdateInfo, String> {
     check_github_release(env!("CARGO_PKG_VERSION"))
         .await
@@ -641,6 +651,7 @@ pub fn run() {
             remove_track_from_playlist,
             get_cache_stats,
             clear_cache,
+            invalidate_cached_track,
             check_release_update,
             get_instances,
             set_instances

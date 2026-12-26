@@ -293,6 +293,7 @@ let currentAudioLoaded = false;
 let isSeeking = false;
 let playRequestSeq = 0;
 let consecutiveErrors = 0;
+let recoveredTrackId: string | null = null;
 const recentPlayedIds: string[] = [];
 
 let trackMenuTarget: Track | null = null;
@@ -1748,6 +1749,11 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
 
   const reqSeq = ++playRequestSeq;
 
+  // Cleanly reset WebView media pipeline before switching tracks so it never gets stuck
+  audioEl.pause();
+  audioEl.removeAttribute("src");
+  audioEl.load();
+
   currentTrack = track;
   currentAudioLoaded = false;
   npTitle.textContent = track.title;
@@ -1793,8 +1799,11 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
       : `STREAMING → CACHE · ${codecLabel} ${selection.stream.qualityLabel}`;
     streamBadge.classList.toggle("cached", cached);
 
-    audioEl.src = playbackUrl;
+    const sep = playbackUrl.includes("?") ? "&" : "?";
+    audioEl.src = `${playbackUrl}${sep}r=${reqSeq}`;
+    audioEl.load();
     await audioEl.play();
+    recoveredTrackId = null;
     setPlayIcon(true);
     hideStatus();
     renderView();
@@ -2148,6 +2157,20 @@ popoverSettingsBtn.addEventListener("click", () => {
 audioEl.addEventListener("play", () => setPlayIcon(true));
 audioEl.addEventListener("pause", () => setPlayIcon(false));
 audioEl.addEventListener("ended", () => void playNext(true));
+audioEl.addEventListener("error", () => {
+  if (!currentAudioLoaded || !currentTrack || !isTauriEnv()) return;
+  const failedTrack = currentTrack;
+  if (recoveredTrackId === failedTrack.id) return;
+  recoveredTrackId = failedTrack.id;
+  showToast("Stream stalled — retrying automatically...");
+  void invoke("invalidate_cached_track", { videoId: failedTrack.id, quality })
+    .catch(() => {})
+    .finally(() => {
+      if (currentTrack && currentTrack.id === failedTrack.id) {
+        void playTrack(failedTrack, { resetQueue: false });
+      }
+    });
+});
 
 audioEl.addEventListener("timeupdate", () => {
   if (isSeeking) return;

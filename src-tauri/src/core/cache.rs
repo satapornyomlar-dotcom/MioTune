@@ -264,42 +264,61 @@ impl RollingCache {
 
             while offset < total_size {
                 let end = (offset + DOWNLOAD_CHUNK_BYTES - 1).min(total_size - 1);
-                let mut req = cache_ref
-                    .http
-                    .get(&active.stream_url)
-                    .header("Range", format!("bytes={offset}-{end}"));
-                if let Some(ua) = active.user_agent.as_deref() {
-                    req = req.header("User-Agent", ua);
+                let mut chunk_ok = false;
+                let mut eof = false;
+
+                // Retry each 1MB chunk up to 3 times so brief Wi-Fi/mobile hiccups never stall playback
+                for attempt in 0..3 {
+                    let mut req = cache_ref
+                        .http
+                        .get(&active.stream_url)
+                        .header("Range", format!("bytes={offset}-{end}"));
+                    if let Some(ua) = active.user_agent.as_deref() {
+                        req = req.header("User-Agent", ua);
+                    }
+
+                    let resp = match req.send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) if r.status().as_u16() == 416 => {
+                            eof = true;
+                            chunk_ok = true;
+                            break;
+                        }
+                        _ => {
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            continue;
+                        }
+                    };
+
+                    match resp.bytes().await {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            if file.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                            let _ = file.flush().await;
+                            offset += bytes.len() as u64;
+                            active.written_bytes.store(offset, Ordering::Release);
+                            active.notify.notify_waiters();
+                            chunk_ok = true;
+                            break;
+                        }
+                        _ => {
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                        }
+                    }
                 }
 
-                let resp = match req.send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    Ok(r) if r.status().as_u16() == 416 => break,
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                };
-
-                let mut resp = resp;
-                let mut chunk_written: u64 = 0;
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if file.write_all(&chunk).await.is_err() {
-                        ok = false;
-                        break;
-                    }
-                    chunk_written += chunk.len() as u64;
+                if eof {
+                    break;
                 }
-
-                if !ok || chunk_written == 0 {
+                if !chunk_ok {
                     ok = false;
                     break;
                 }
-
-                let _ = file.flush().await;
-                offset += chunk_written;
-                active.written_bytes.store(offset, Ordering::Release);
-                active.notify.notify_waiters();
             }
 
             drop(file);
@@ -466,6 +485,15 @@ impl RollingCache {
             }
         }
         self.stats()
+    }
+
+    pub fn evict_key(&self, video_id: &str, quality: BitrateQuality) {
+        let key = Self::make_key(video_id, quality);
+        if let Ok(mut guard) = self.active.write() {
+            guard.remove(&key);
+        }
+        let _ = fs::remove_file(self.audio_path(&key));
+        let _ = fs::remove_file(self.part_path(&key));
     }
 
     fn list_audio_files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
