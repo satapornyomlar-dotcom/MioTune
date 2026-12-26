@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { check as checkDesktopUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
 type BitrateQuality = "low" | "normal";
+type ActiveTab = "home" | "results" | "upnext" | "playlists";
 
 interface Track {
   id: string;
@@ -25,16 +29,65 @@ interface StreamSelection {
   instanceUsed: string;
 }
 
+interface PlaybackPayload {
+  selection: StreamSelection;
+  playbackUrl: string;
+  cached: boolean;
+  cacheBytes: number;
+  totalCacheBytes: number;
+}
+
+interface HomeFeed {
+  recent: Track[];
+  top: Track[];
+  recommended: Track[];
+}
+
+interface SavedPlaylist {
+  id: string;
+  name: string;
+  tracks: Track[];
+}
+
+interface CacheStats {
+  fileCount: number;
+  totalBytes: number;
+  maxBytes: number;
+}
+
+interface ReleaseUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  apkUrl: string | null;
+  exeUrl: string | null;
+  notes: string;
+}
+
 const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+const brandBtn = document.getElementById("brand-btn") as HTMLButtonElement;
+const contentEl = document.querySelector(".content") as HTMLElement;
 const searchForm = document.getElementById("search-form") as HTMLFormElement;
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
+const updateBanner = document.getElementById("update-banner") as HTMLDivElement;
+const updateBannerText = document.getElementById("update-banner-text") as HTMLSpanElement;
+const updateActionBtn = document.getElementById("update-action-btn") as HTMLButtonElement;
+const updateDismissBtn = document.getElementById("update-dismiss-btn") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLDivElement;
 const listHeading = document.getElementById("list-heading") as HTMLHeadingElement;
-const trackListEl = document.getElementById("track-list") as HTMLDivElement;
+const mainViewEl = document.getElementById("main-view") as HTMLDivElement;
+
+const tabHomeBtn = document.getElementById("tab-home") as HTMLButtonElement;
 const tabResultsBtn = document.getElementById("tab-results") as HTMLButtonElement;
 const tabUpNextBtn = document.getElementById("tab-upnext") as HTMLButtonElement;
+const tabPlaylistsBtn = document.getElementById("tab-playlists") as HTMLButtonElement;
+
+const playlistImportBar = document.getElementById("playlist-import-bar") as HTMLDivElement;
+const playlistUrlInput = document.getElementById("playlist-url-input") as HTMLInputElement;
+const playlistImportBtn = document.getElementById("playlist-import-btn") as HTMLButtonElement;
 
 const bitrateLowBtn = document.getElementById("bitrate-low") as HTMLButtonElement;
 const bitrateNormalBtn = document.getElementById("bitrate-normal") as HTMLButtonElement;
@@ -53,20 +106,29 @@ const npTitle = document.getElementById("np-title") as HTMLDivElement;
 const npArtist = document.getElementById("np-artist") as HTMLDivElement;
 const streamBadge = document.getElementById("stream-badge") as HTMLSpanElement;
 
-const instancesBtn = document.getElementById("instances-btn") as HTMLButtonElement;
-const instancesModal = document.getElementById("instances-modal") as HTMLDivElement;
+const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement;
+const settingsModal = document.getElementById("settings-modal") as HTMLDivElement;
+const updateStatusText = document.getElementById("update-status-text") as HTMLDivElement;
+const checkUpdateBtn = document.getElementById("check-update-btn") as HTMLButtonElement;
+const cacheStatsText = document.getElementById("cache-stats-text") as HTMLDivElement;
+const clearCacheBtn = document.getElementById("clear-cache-btn") as HTMLButtonElement;
 const instancesTextarea = document.getElementById("instances-textarea") as HTMLTextAreaElement;
 const modalClose = document.getElementById("modal-close") as HTMLButtonElement;
 const modalCancel = document.getElementById("modal-cancel") as HTMLButtonElement;
 const modalSave = document.getElementById("modal-save") as HTMLButtonElement;
 
 let quality: BitrateQuality = "normal";
-let activeTab: "results" | "upnext" = "results";
+let activeTab: ActiveTab = "home";
+let homeFeed: HomeFeed = { recent: [], top: [], recommended: [] };
 let searchResults: Track[] = [];
 let upNextQueue: Track[] = [];
+let playlists: SavedPlaylist[] = [];
 let playedHistory: Track[] = [];
 let currentTrack: Track | null = null;
 let isSeeking = false;
+let playRequestSeq = 0;
+let pendingDesktopUpdate: Update | null = null;
+let pendingReleaseUpdate: ReleaseUpdateInfo | null = null;
 
 audioEl.volume = Number(volumeBar.value);
 
@@ -76,6 +138,10 @@ function formatTime(totalSecs: number): string {
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
   return `${mins}:${rem < 10 ? "0" : ""}${rem}`;
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function showStatus(message: string, isError = false): void {
@@ -90,78 +156,302 @@ function hideStatus(): void {
   statusBanner.classList.add("hidden");
 }
 
+async function runUpdateCheck(manual = false): Promise<void> {
+  if (!isTauriEnv()) {
+    if (manual) updateStatusText.textContent = "Available inside installed app only";
+    return;
+  }
+
+  if (manual) {
+    updateStatusText.textContent = "Checking for updates...";
+  }
+
+  // 1) Try native Desktop signed auto-updater first (Windows/macOS/Linux)
+  try {
+    const update = await checkDesktopUpdate();
+    if (update) {
+      pendingDesktopUpdate = update;
+      pendingReleaseUpdate = null;
+      updateBannerText.textContent = `MioTune v${update.version} is available!`;
+      updateActionBtn.textContent = "Update & Restart";
+      updateBanner.classList.remove("hidden");
+      updateStatusText.textContent = `Update v${update.version} ready to install`;
+      return;
+    }
+  } catch {
+    // Falls back to cross-platform GitHub Releases checker (Android / unsigned builds)
+  }
+
+  // 2) Cross-platform GitHub Release check (works on Android APK & Desktop)
+  try {
+    const info = await invoke<ReleaseUpdateInfo>("check_release_update");
+    if (info.hasUpdate) {
+      pendingReleaseUpdate = info;
+      pendingDesktopUpdate = null;
+      const isAndroid = /android/i.test(navigator.userAgent);
+      updateBannerText.textContent = `MioTune v${info.latestVersion} is available!`;
+      updateActionBtn.textContent = isAndroid && info.apkUrl ? "Download APK" : "Download Update";
+      updateBanner.classList.remove("hidden");
+      updateStatusText.textContent = `New version v${info.latestVersion} available`;
+    } else if (manual) {
+      updateStatusText.textContent = `You're up to date (v${info.currentVersion})`;
+    }
+  } catch (err) {
+    if (manual) {
+      updateStatusText.textContent = `Check failed: ${String(err)}`;
+    }
+  }
+}
+
+updateDismissBtn.addEventListener("click", () => {
+  updateBanner.classList.add("hidden");
+});
+
+updateActionBtn.addEventListener("click", async () => {
+  if (pendingDesktopUpdate) {
+    updateActionBtn.disabled = true;
+    updateActionBtn.textContent = "Updating...";
+    try {
+      await pendingDesktopUpdate.downloadAndInstall();
+      await relaunch();
+    } catch (err) {
+      updateActionBtn.disabled = false;
+      updateActionBtn.textContent = "Retry Update";
+      showStatus(`Auto-update failed: ${String(err)}`, true);
+    }
+    return;
+  }
+
+  if (pendingReleaseUpdate) {
+    const isAndroid = /android/i.test(navigator.userAgent);
+    const targetUrl =
+      (isAndroid ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
+      pendingReleaseUpdate.releaseUrl;
+    if (targetUrl) {
+      window.open(targetUrl, "_blank");
+    }
+  }
+});
+
+checkUpdateBtn.addEventListener("click", () => {
+  void runUpdateCheck(true);
+});
+
 function setPlayIcon(isPlaying: boolean): void {
   playIcon.innerHTML = isPlaying
     ? '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />'
     : '<path d="M8 5v14l11-7z" />';
 }
 
-function renderTrackList(): void {
-  const tracks = activeTab === "results" ? searchResults : upNextQueue;
-  listHeading.textContent =
-    activeTab === "results"
-      ? searchResults.length > 0
-        ? `Results (${searchResults.length})`
-        : "Search Music"
-      : `Up Next (${upNextQueue.length})`;
+function createTrackRow(track: Track): HTMLButtonElement {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "track-row";
+  if (currentTrack && currentTrack.id === track.id) {
+    row.classList.add("playing");
+  }
 
+  const img = document.createElement("img");
+  img.className = "track-thumb";
+  img.src = track.thumbnail || "";
+  img.alt = "";
+  img.loading = "lazy";
+
+  const info = document.createElement("div");
+  info.className = "track-info";
+
+  const title = document.createElement("div");
+  title.className = "track-title";
+  title.textContent = track.title;
+
+  const artist = document.createElement("div");
+  artist.className = "track-artist";
+  artist.textContent = track.artist;
+
+  info.appendChild(title);
+  info.appendChild(artist);
+
+  const dur = document.createElement("span");
+  dur.className = "track-duration";
+  dur.textContent = formatTime(track.durationSecs);
+
+  row.appendChild(img);
+  row.appendChild(info);
+  row.appendChild(dur);
+
+  row.addEventListener("click", () => {
+    void playTrack(track);
+  });
+
+  return row;
+}
+
+function renderEmpty(icon: string, title: string, sub: string): void {
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+  empty.innerHTML = `<div class="empty-icon">${icon}</div><p class="empty-title">${title}</p><p class="empty-sub">${sub}</p>`;
+  mainViewEl.appendChild(empty);
+}
+
+function renderView(): void {
+  tabHomeBtn.classList.toggle("active", activeTab === "home");
   tabResultsBtn.classList.toggle("active", activeTab === "results");
   tabUpNextBtn.classList.toggle("active", activeTab === "upnext");
+  tabPlaylistsBtn.classList.toggle("active", activeTab === "playlists");
+  playlistImportBar.classList.toggle("hidden", activeTab !== "playlists");
 
-  trackListEl.innerHTML = "";
+  mainViewEl.innerHTML = "";
 
-  if (tracks.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    empty.innerHTML =
-      activeTab === "results"
-        ? '<div class="empty-icon">♪</div><p class="empty-title">Audio-only. Zero clutter.</p><p class="empty-sub">Type a song or artist above to stream directly without video or ads.</p>'
-        : '<div class="empty-icon">≡</div><p class="empty-title">Up Next is empty</p><p class="empty-sub">Play any song to populate related tracks automatically.</p>';
-    trackListEl.appendChild(empty);
+  if (activeTab === "home") {
+    listHeading.textContent = "Home";
+    const hasAny =
+      homeFeed.recommended.length > 0 ||
+      homeFeed.top.length > 0 ||
+      homeFeed.recent.length > 0;
+
+    if (!hasAny) {
+      renderEmpty(
+        "♪",
+        "Audio-only. Zero clutter.",
+        "Search and play a few songs to unlock local recommendations tailored to your listening."
+      );
+      return;
+    }
+
+    if (homeFeed.recommended.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Recommended For You";
+      mainViewEl.appendChild(h);
+      for (const t of homeFeed.recommended) {
+        mainViewEl.appendChild(createTrackRow(t));
+      }
+    }
+
+    if (homeFeed.top.length > 0) {
+      const h = document.createElement("div");
+      h.className = "sub-heading";
+      h.textContent = "Listen Again";
+      mainViewEl.appendChild(h);
+      for (const t of homeFeed.top) {
+        mainViewEl.appendChild(createTrackRow(t));
+      }
+    }
     return;
   }
 
-  for (const track of tracks) {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.className = "track-row";
-    if (currentTrack && currentTrack.id === track.id) {
-      row.classList.add("playing");
+  if (activeTab === "results") {
+    listHeading.textContent =
+      searchResults.length > 0 ? `Results (${searchResults.length})` : "Search Music";
+    if (searchResults.length === 0) {
+      renderEmpty("⌕", "No search results yet", "Type a song or artist in the search bar above.");
+      return;
+    }
+    for (const t of searchResults) {
+      mainViewEl.appendChild(createTrackRow(t));
+    }
+    return;
+  }
+
+  if (activeTab === "upnext") {
+    listHeading.textContent = `Up Next (${upNextQueue.length})`;
+    if (upNextQueue.length === 0) {
+      renderEmpty("≡", "Up Next is empty", "Play any song to populate related tracks automatically.");
+      return;
+    }
+    for (const t of upNextQueue) {
+      mainViewEl.appendChild(createTrackRow(t));
+    }
+    return;
+  }
+
+  if (activeTab === "playlists") {
+    listHeading.textContent = `Playlists (${playlists.length})`;
+    if (playlists.length === 0) {
+      renderEmpty(
+        "♫",
+        "No playlists saved",
+        "Paste an Unlisted or Public YouTube / YouTube Music playlist URL above to import it."
+      );
+      return;
     }
 
-    const img = document.createElement("img");
-    img.className = "track-thumb";
-    img.src = track.thumbnail || "";
-    img.alt = "";
-    img.loading = "lazy";
+    for (const pl of playlists) {
+      const card = document.createElement("div");
+      card.className = "playlist-card";
 
-    const info = document.createElement("div");
-    info.className = "track-info";
+      const meta = document.createElement("div");
+      meta.className = "playlist-card-meta";
+      const title = document.createElement("div");
+      title.className = "playlist-card-title";
+      title.textContent = pl.name;
+      const sub = document.createElement("div");
+      sub.className = "playlist-card-sub";
+      sub.textContent = `${pl.tracks.length} tracks`;
+      meta.appendChild(title);
+      meta.appendChild(sub);
 
-    const title = document.createElement("div");
-    title.className = "track-title";
-    title.textContent = track.title;
+      const actions = document.createElement("div");
+      actions.className = "playlist-card-actions";
 
-    const artist = document.createElement("div");
-    artist.className = "track-artist";
-    artist.textContent = track.artist;
+      const playAll = document.createElement("button");
+      playAll.type = "button";
+      playAll.className = "pill-btn active";
+      playAll.textContent = "Play";
+      playAll.addEventListener("click", () => {
+        if (pl.tracks.length === 0) return;
+        upNextQueue = pl.tracks.slice(1);
+        activeTab = "upnext";
+        void playTrack(pl.tracks[0]);
+      });
 
-    info.appendChild(title);
-    info.appendChild(artist);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "pill-btn";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        if (!isTauriEnv()) return;
+        try {
+          playlists = await invoke<SavedPlaylist[]>("delete_playlist", {
+            playlistId: pl.id,
+          });
+          renderView();
+        } catch (err) {
+          showStatus(`Delete failed: ${String(err)}`, true);
+        }
+      });
 
-    const dur = document.createElement("span");
-    dur.className = "track-duration";
-    dur.textContent = formatTime(track.durationSecs);
+      actions.appendChild(playAll);
+      actions.appendChild(delBtn);
 
-    row.appendChild(img);
-    row.appendChild(info);
-    row.appendChild(dur);
+      card.appendChild(meta);
+      card.appendChild(actions);
+      mainViewEl.appendChild(card);
+    }
+  }
+}
 
-    row.addEventListener("click", () => {
-      void playTrack(track);
-    });
+async function refreshHomeFeed(): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    homeFeed = await invoke<HomeFeed>("get_home_feed");
+    if (activeTab === "home") {
+      renderView();
+    }
+  } catch {
+    // Non-fatal on startup
+  }
+}
 
-    trackListEl.appendChild(row);
+async function refreshPlaylists(): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    playlists = await invoke<SavedPlaylist[]>("list_playlists");
+    if (activeTab === "playlists") {
+      renderView();
+    }
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -170,7 +460,7 @@ async function handleSearch(query: string): Promise<void> {
   if (!trimmed) return;
 
   if (!isTauriEnv()) {
-    showStatus("UI Preview Mode: Install/run the Tauri desktop build to search live via Rust.", false);
+    showStatus("UI Preview Mode: Run the Tauri desktop build to search live via Rust.");
     return;
   }
 
@@ -179,7 +469,7 @@ async function handleSearch(query: string): Promise<void> {
     const results = await invoke<Track[]>("search_songs", { query: trimmed });
     searchResults = results;
     activeTab = "results";
-    renderTrackList();
+    renderView();
     if (results.length === 0) {
       showStatus("No songs found. Try another query.");
     } else {
@@ -192,7 +482,7 @@ async function handleSearch(query: string): Promise<void> {
 
 async function playTrack(track: Track): Promise<void> {
   if (!isTauriEnv()) {
-    showStatus("UI Preview Mode: Audio streaming runs inside the Tauri app.", false);
+    showStatus("UI Preview Mode: Audio streaming runs inside the Tauri app.");
     return;
   }
 
@@ -203,6 +493,8 @@ async function playTrack(track: Track): Promise<void> {
     }
   }
 
+  const reqSeq = ++playRequestSeq;
+
   currentTrack = track;
   npTitle.textContent = track.title;
   npArtist.textContent = `Loading (${quality === "low" ? "Low" : "128k"})...`;
@@ -210,14 +502,19 @@ async function playTrack(track: Track): Promise<void> {
     npThumb.src = track.thumbnail;
     npThumb.classList.remove("hidden");
   }
-  renderTrackList();
+  renderView();
 
   try {
-    const selection = await invoke<StreamSelection>("get_audio_stream", {
+    const payload = await invoke<PlaybackPayload>("get_audio_stream", {
       videoId: track.id,
       quality,
     });
 
+    if (reqSeq !== playRequestSeq) {
+      return;
+    }
+
+    const { selection, playbackUrl, cached } = payload;
     currentTrack = selection.track;
     npTitle.textContent = selection.track.title;
     npArtist.textContent = selection.track.artist;
@@ -229,25 +526,74 @@ async function playTrack(track: Track): Promise<void> {
     const codecLabel = selection.stream.codec
       ? selection.stream.codec.toUpperCase()
       : "AUDIO";
-    streamBadge.textContent = `${codecLabel} · ${selection.stream.qualityLabel}`;
-    streamBadge.title = `Instance: ${selection.instanceUsed}`;
+    streamBadge.textContent = cached
+      ? `CACHED · ${codecLabel} ${selection.stream.qualityLabel}`
+      : `${codecLabel} · ${selection.stream.qualityLabel}`;
+    streamBadge.title = `Source: ${selection.instanceUsed}`;
     streamBadge.classList.remove("hidden");
+    streamBadge.classList.toggle("cached", cached);
 
-    if (selection.related.length > 0) {
-      const seen = new Set(playedHistory.map((t) => t.id));
-      seen.add(selection.track.id);
-      upNextQueue = selection.related.filter((t) => !seen.has(t.id));
-    }
-
-    audioEl.src = selection.stream.url;
+    audioEl.src = playbackUrl;
     await audioEl.play();
     setPlayIcon(true);
     hideStatus();
-    renderTrackList();
+    renderView();
+
+    // Populate Up Next & pre-cache next track asynchronously so playback starts instantly
+    void populateUpNextAndPrefetch(selection.track.id, selection.related);
   } catch (err) {
+    if (reqSeq !== playRequestSeq) return;
     npArtist.textContent = "Playback failed";
     setPlayIcon(false);
     showStatus(`Stream error: ${String(err)}`, true);
+  }
+}
+
+async function populateUpNextAndPrefetch(
+  videoId: string,
+  initialRelated: Track[]
+): Promise<void> {
+  let related = initialRelated;
+  if (related.length === 0 && upNextQueue.length < 3) {
+    try {
+      related = await invoke<Track[]>("get_related_tracks", { videoId });
+    } catch {
+      related = [];
+    }
+  }
+
+  if (related.length > 0 && upNextQueue.length < 3) {
+    const seen = new Set(playedHistory.map((t) => t.id));
+    seen.add(videoId);
+    for (const existing of upNextQueue) {
+      seen.add(existing.id);
+    }
+    const additions = related.filter((t) => !seen.has(t.id));
+    upNextQueue = upNextQueue.concat(additions);
+    if (activeTab === "upnext") {
+      renderView();
+    }
+  }
+
+  const nextTrack = upNextQueue[0];
+  if (nextTrack) {
+    try {
+      await invoke<boolean>("prefetch_track", {
+        videoId: nextTrack.id,
+        quality,
+      });
+    } catch {
+      // Background prefetch failure is non-fatal
+    }
+  }
+}
+
+function togglePlay(): void {
+  if (!audioEl.src) return;
+  if (audioEl.paused) {
+    void audioEl.play();
+  } else {
+    audioEl.pause();
   }
 }
 
@@ -276,39 +622,72 @@ function playPrev(): void {
   }
 }
 
+function adjustVolume(delta: number): void {
+  const next = Math.min(1, Math.max(0, audioEl.volume + delta));
+  audioEl.volume = next;
+  volumeBar.value = String(next);
+}
+
 function setBitrate(nextQuality: BitrateQuality): void {
   quality = nextQuality;
   bitrateLowBtn.classList.toggle("active", quality === "low");
   bitrateNormalBtn.classList.toggle("active", quality === "normal");
 }
 
+function goHome(): void {
+  activeTab = "home";
+  renderView();
+  contentEl.scrollTop = 0;
+  void refreshHomeFeed();
+}
+
+brandBtn.addEventListener("click", goHome);
+
 searchForm.addEventListener("submit", (e) => {
   e.preventDefault();
   void handleSearch(searchInput.value);
 });
 
+tabHomeBtn.addEventListener("click", goHome);
+
 tabResultsBtn.addEventListener("click", () => {
   activeTab = "results";
-  renderTrackList();
+  renderView();
 });
 
 tabUpNextBtn.addEventListener("click", () => {
   activeTab = "upnext";
-  renderTrackList();
+  renderView();
+});
+
+tabPlaylistsBtn.addEventListener("click", () => {
+  activeTab = "playlists";
+  renderView();
+  void refreshPlaylists();
+});
+
+playlistImportBtn.addEventListener("click", async () => {
+  const raw = playlistUrlInput.value.trim();
+  if (!raw) return;
+  if (!isTauriEnv()) {
+    showStatus("UI Preview Mode: Playlist import runs inside the Tauri app.");
+    return;
+  }
+  showStatus("Importing playlist...");
+  try {
+    const saved = await invoke<SavedPlaylist>("import_playlist", { urlOrId: raw });
+    playlistUrlInput.value = "";
+    await refreshPlaylists();
+    showStatus(`Imported "${saved.name}" (${saved.tracks.length} tracks).`);
+  } catch (err) {
+    showStatus(`Playlist import failed: ${String(err)}`, true);
+  }
 });
 
 bitrateLowBtn.addEventListener("click", () => setBitrate("low"));
 bitrateNormalBtn.addEventListener("click", () => setBitrate("normal"));
 
-playBtn.addEventListener("click", () => {
-  if (!audioEl.src) return;
-  if (audioEl.paused) {
-    void audioEl.play();
-  } else {
-    audioEl.pause();
-  }
-});
-
+playBtn.addEventListener("click", togglePlay);
 prevBtn.addEventListener("click", playPrev);
 nextBtn.addEventListener("click", playNext);
 
@@ -339,32 +718,48 @@ volumeBar.addEventListener("input", () => {
   audioEl.volume = Number(volumeBar.value);
 });
 
-async function openInstancesModal(): Promise<void> {
+async function openSettingsModal(): Promise<void> {
   if (!isTauriEnv()) {
+    cacheStatsText.textContent = "0.0 MB / 200.0 MB (0 tracks)";
     instancesTextarea.value =
       "https://pipedapi.kavin.rocks\nhttps://api.piped.private.coffee\nhttps://pipedapi.adminforge.de";
-    instancesModal.classList.remove("hidden");
+    settingsModal.classList.remove("hidden");
     return;
   }
 
   try {
-    const list = await invoke<string[]>("get_instances");
+    const [list, stats] = await Promise.all([
+      invoke<string[]>("get_instances"),
+      invoke<CacheStats>("get_cache_stats"),
+    ]);
     instancesTextarea.value = list.join("\n");
-    instancesModal.classList.remove("hidden");
+    cacheStatsText.textContent = `${formatMb(stats.totalBytes)} / ${formatMb(stats.maxBytes)} (${stats.fileCount} tracks)`;
+    settingsModal.classList.remove("hidden");
   } catch (err) {
-    showStatus(`Failed to load instances: ${String(err)}`, true);
+    showStatus(`Failed to load settings: ${String(err)}`, true);
   }
 }
 
-function closeInstancesModal(): void {
-  instancesModal.classList.add("hidden");
+function closeSettingsModal(): void {
+  settingsModal.classList.add("hidden");
 }
 
-instancesBtn.addEventListener("click", () => {
-  void openInstancesModal();
+settingsBtn.addEventListener("click", () => {
+  void openSettingsModal();
 });
-modalClose.addEventListener("click", closeInstancesModal);
-modalCancel.addEventListener("click", closeInstancesModal);
+modalClose.addEventListener("click", closeSettingsModal);
+modalCancel.addEventListener("click", closeSettingsModal);
+
+clearCacheBtn.addEventListener("click", async () => {
+  if (!isTauriEnv()) return;
+  try {
+    const stats = await invoke<CacheStats>("clear_cache");
+    cacheStatsText.textContent = `${formatMb(stats.totalBytes)} / ${formatMb(stats.maxBytes)} (${stats.fileCount} tracks)`;
+    showStatus("Rolling cache cleared.");
+  } catch (err) {
+    showStatus(`Failed to clear cache: ${String(err)}`, true);
+  }
+});
 
 modalSave.addEventListener("click", async () => {
   const lines = instancesTextarea.value
@@ -373,19 +768,44 @@ modalSave.addEventListener("click", async () => {
     .filter((line) => line.length > 0);
 
   if (!isTauriEnv()) {
-    closeInstancesModal();
+    closeSettingsModal();
     return;
   }
 
   try {
     await invoke<string[]>("set_instances", { instances: lines });
-    closeInstancesModal();
-    showStatus(`Saved ${lines.length} Piped instance(s).`);
+    closeSettingsModal();
+    showStatus(`Saved ${lines.length} Piped fallback instance(s).`);
   } catch (err) {
     showStatus(`Invalid instances: ${String(err)}`, true);
   }
 });
 
-if (!isTauriEnv()) {
+if (isTauriEnv()) {
+  void listen<string>("miotune-hotkey", (event) => {
+    switch (event.payload) {
+      case "toggle-play":
+        togglePlay();
+        break;
+      case "next":
+        playNext();
+        break;
+      case "prev":
+        playPrev();
+        break;
+      case "vol-up":
+        adjustVolume(0.08);
+        break;
+      case "vol-down":
+        adjustVolume(-0.08);
+        break;
+    }
+  });
+  void refreshHomeFeed();
+  void refreshPlaylists();
+  void runUpdateCheck(false);
+} else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
+
+renderView();

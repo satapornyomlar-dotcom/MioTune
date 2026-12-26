@@ -12,10 +12,10 @@
   <body>
     <div class="app-shell">
       <header class="topbar">
-        <div class="brand" aria-label="MioTune">
+        <button id="brand-btn" class="brand" type="button" title="Back to Home" aria-label="MioTune Home">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">MioTune</span>
-        </div>
+        </button>
 
         <form id="search-form" class="search-form" role="search">
           <input
@@ -57,11 +57,11 @@
             </button>
           </div>
           <button
-            id="instances-btn"
+            id="settings-btn"
             class="btn-icon"
             type="button"
-            title="Piped API instances"
-            aria-label="Configure Piped API instances"
+            title="Settings, Cache & Instances"
+            aria-label="Open settings"
           >
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
               <path
@@ -73,26 +73,37 @@
       </header>
 
       <main class="content">
+        <div id="update-banner" class="update-banner hidden" role="alert">
+          <span id="update-banner-text">New update available!</span>
+          <div class="update-banner-actions">
+            <button id="update-action-btn" class="pill-btn active" type="button">Update Now</button>
+            <button id="update-dismiss-btn" class="btn-icon" type="button" aria-label="Dismiss">✕</button>
+          </div>
+        </div>
         <div id="status-banner" class="status-banner hidden" role="status"></div>
 
         <section class="section">
           <div class="section-header">
-            <h1 id="list-heading" class="section-title">Search Music</h1>
+            <h1 id="list-heading" class="section-title">Home</h1>
             <div class="tab-group">
-              <button id="tab-results" class="tab-btn active" type="button">Results</button>
+              <button id="tab-home" class="tab-btn active" type="button">Home</button>
+              <button id="tab-results" class="tab-btn" type="button">Results</button>
               <button id="tab-upnext" class="tab-btn" type="button">Up Next</button>
+              <button id="tab-playlists" class="tab-btn" type="button">Playlists</button>
             </div>
           </div>
 
-          <div id="track-list" class="track-list">
-            <div class="empty-state">
-              <div class="empty-icon" aria-hidden="true">♪</div>
-              <p class="empty-title">Audio-only. Zero clutter.</p>
-              <p class="empty-sub">
-                Type a song or artist above to stream directly without video or ads.
-              </p>
-            </div>
+          <div id="playlist-import-bar" class="playlist-import-bar hidden">
+            <input
+              id="playlist-url-input"
+              class="search-input playlist-input"
+              type="text"
+              placeholder="Paste Unlisted YouTube / YT Music playlist URL or ID..."
+            />
+            <button id="playlist-import-btn" class="pill-btn active" type="button">Import</button>
           </div>
+
+          <div id="main-view" class="track-list"></div>
         </section>
       </main>
 
@@ -112,7 +123,7 @@
 
         <div class="player-inner">
           <div class="player-controls">
-            <button id="prev-btn" class="ctrl-btn" type="button" title="Previous" aria-label="Previous">
+            <button id="prev-btn" class="ctrl-btn" type="button" title="Previous (Ctrl+Alt+Left)" aria-label="Previous">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
                 <path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" />
               </svg>
@@ -121,14 +132,14 @@
               id="play-btn"
               class="ctrl-btn ctrl-play"
               type="button"
-              title="Play / Pause"
+              title="Play / Pause (Ctrl+Alt+P)"
               aria-label="Play or Pause"
             >
               <svg id="play-icon" viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
                 <path d="M8 5v14l11-7z" />
               </svg>
             </button>
-            <button id="next-btn" class="ctrl-btn" type="button" title="Next" aria-label="Next">
+            <button id="next-btn" class="ctrl-btn" type="button" title="Next (Ctrl+Alt+Right)" aria-label="Next">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
                 <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
               </svg>
@@ -167,18 +178,53 @@
       </footer>
     </div>
 
-    <!-- Lightweight modal for editing Piped fallback instances -->
-    <div id="instances-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <!-- Settings Modal: Rolling Cache, Global Hotkeys & Piped Fallback Instances -->
+    <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card">
         <div class="modal-header">
-          <h2>Piped API Instances</h2>
+          <h2>Settings</h2>
           <button id="modal-close" class="btn-icon" type="button" aria-label="Close">✕</button>
         </div>
-        <p class="modal-desc">One URL per line. MioTune automatically falls back in order.</p>
-        <textarea id="instances-textarea" class="instances-textarea" rows="6"></textarea>
+
+        <div class="settings-block">
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">App Updates (v0.2.0)</div>
+              <div id="update-status-text" class="modal-desc">Auto-checks on startup</div>
+            </div>
+            <button id="check-update-btn" class="pill-btn" type="button">Check Now</button>
+          </div>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Rolling Audio Cache</div>
+              <div id="cache-stats-text" class="modal-desc">0 MB / 200 MB (0 tracks)</div>
+            </div>
+            <button id="clear-cache-btn" class="pill-btn" type="button">Clear Cache</button>
+          </div>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-label">Global Hotkeys (Desktop)</div>
+          <div class="modal-desc">
+            Media Keys or <code>Ctrl+Alt+P</code> (Play/Pause), <code>Ctrl+Alt+←/→</code> (Prev/Next),
+            <code>Ctrl+Alt+↑/↓</code> (Volume)
+          </div>
+        </div>
+
+        <div class="settings-block">
+          <div class="settings-label">Piped Fallback Instances</div>
+          <p class="modal-desc">
+            Used automatically if direct YouTube InnerTube fails. One URL per line.
+          </p>
+          <textarea id="instances-textarea" class="instances-textarea" rows="5"></textarea>
+        </div>
+
         <div class="modal-actions">
-          <button id="modal-cancel" class="pill-btn" type="button">Cancel</button>
-          <button id="modal-save" class="pill-btn active" type="button">Save</button>
+          <button id="modal-cancel" class="pill-btn" type="button">Close</button>
+          <button id="modal-save" class="pill-btn active" type="button">Save Instances</button>
         </div>
       </div>
     </div>

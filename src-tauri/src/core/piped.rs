@@ -1,5 +1,6 @@
 use crate::core::{
-    AudioStreamInfo, BitrateQuality, CoreError, MusicProvider, StreamSelection, Track,
+    AudioStreamInfo, BitrateQuality, CoreError, ImportedPlaylist, MusicProvider, StreamSelection,
+    Track,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -17,7 +18,7 @@ pub const DEFAULT_PIPED_INSTANCES: &[&str] = &[
     "https://pipedapi-libre.kavin.rocks",
 ];
 
-const REQUEST_TIMEOUT_SECS: u64 = 8;
+const REQUEST_TIMEOUT_SECS: u64 = 4;
 
 pub struct PipedClient {
     http: Client,
@@ -178,6 +179,33 @@ impl MusicProvider for PipedClient {
             instance_used,
         })
     }
+
+    async fn get_playlist(&self, playlist_id: &str) -> Result<ImportedPlaylist, CoreError> {
+        let path = format!("/playlists/{playlist_id}");
+        let (resp, _instance): (PipedPlaylistResponse, String) =
+            self.fetch_json(&path, &[]).await?;
+
+        let tracks = resp
+            .related_streams
+            .into_iter()
+            .filter_map(PipedSearchItem::into_track)
+            .collect();
+
+        Ok(ImportedPlaylist {
+            id: playlist_id.to_string(),
+            name: resp.name.unwrap_or_else(|| "Imported Playlist".to_string()),
+            tracks,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PipedPlaylistResponse {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    related_streams: Vec<PipedSearchItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,5 +389,6 @@ fn select_best_audio_stream(
         codec: chosen.codec.clone(),
         bitrate: chosen.bitrate,
         quality_label,
+        user_agent: None,
     })
 }
