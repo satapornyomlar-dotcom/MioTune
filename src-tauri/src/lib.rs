@@ -734,6 +734,11 @@ fn set_overlay_config(
 }
 
 #[tauri::command]
+fn set_overlay_opacity(opacity: u8, state: State<'_, AppState>) -> OverlayConfig {
+    state.overlay.set_opacity(opacity)
+}
+
+#[tauri::command]
 fn sync_overlay_state(payload: OverlaySyncPayload, state: State<'_, AppState>) {
     state.overlay.sync_playback(payload);
 }
@@ -929,7 +934,23 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    #[cfg(desktop)]
+    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+        |app, _args, _cwd| {
+            let state = app.state::<AppState>();
+            state.overlay.on_main_shown_externally(app);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_always_on_top(false);
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        },
+    ));
+    #[cfg(not(desktop))]
+    let builder = tauri::Builder::default();
+
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("miotune", |ctx, request, responder| {
             if request.method() == tauri::http::Method::OPTIONS {
@@ -1125,6 +1146,7 @@ pub fn run() {
             set_instances,
             get_overlay_config,
             set_overlay_config,
+            set_overlay_opacity,
             sync_overlay_state,
             overlay_main_set_typing,
             overlay_back_to_mini,

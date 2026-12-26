@@ -1529,6 +1529,38 @@ body.lite-ui .topbar {
   color: #ff6b81;
 }
 
+.overlay-opacity-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.overlay-opacity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.overlay-opacity-val {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--text-primary);
+}
+
+.overlay-opacity-slider {
+  width: 100%;
+}
+
+.overlay-opacity-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .overlay-mini-btn {
   border-color: rgba(255, 0, 51, 0.55);
   background-color: var(--accent-soft);

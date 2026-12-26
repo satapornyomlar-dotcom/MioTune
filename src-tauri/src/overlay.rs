@@ -3,12 +3,21 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_OVERLAY_SHORTCUT: &str = "Alt+M";
+pub const MIN_OVERLAY_OPACITY: u8 = 25;
+pub const MAX_OVERLAY_OPACITY: u8 = 100;
+pub const DEFAULT_OVERLAY_OPACITY: u8 = 92;
+
+fn default_opacity() -> u8 {
+    DEFAULT_OVERLAY_OPACITY
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayConfig {
     pub enabled: bool,
     pub shortcut: String,
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
     pub x: Option<i32>,
     pub y: Option<i32>,
 }
@@ -18,6 +27,7 @@ impl Default for OverlayConfig {
         Self {
             enabled: true,
             shortcut: DEFAULT_OVERLAY_SHORTCUT.to_string(),
+            opacity: DEFAULT_OVERLAY_OPACITY,
             x: None,
             y: None,
         }
@@ -46,6 +56,7 @@ pub fn load_overlay_config(data_dir: &Path) -> OverlayConfig {
             if cfg.shortcut.trim().is_empty() {
                 cfg.shortcut = DEFAULT_OVERLAY_SHORTCUT.to_string();
             }
+            cfg.opacity = cfg.opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
             cfg
         })
         .unwrap_or_default()
@@ -199,6 +210,15 @@ impl OverlayController {
         save_overlay_config(&self.data_dir, &cfg);
         cfg
     }
+    pub fn set_opacity(&self, opacity: u8) -> OverlayConfig {
+        let mut cfg = self.get_config();
+        cfg.opacity = opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+        if let Ok(mut g) = self.config.lock() {
+            *g = cfg.clone();
+        }
+        save_overlay_config(&self.data_dir, &cfg);
+        cfg
+    }
     pub fn sync_playback(&self, _payload: OverlaySyncPayload) {}
     pub fn toggle_from_hotkey(&self, _app: &AppHandle) {}
     pub fn hide_overlay(&self) {}
@@ -217,11 +237,14 @@ impl OverlayController {
 // ============================================================================
 #[cfg(target_os = "windows")]
 mod win_impl {
-    use super::{save_overlay_config, OverlayConfig, OverlaySyncPayload};
+    use super::{
+        save_overlay_config, OverlayConfig, OverlaySyncPayload, MAX_OVERLAY_OPACITY,
+        MIN_OVERLAY_OPACITY,
+    };
     use reqwest::Client;
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager};
@@ -274,15 +297,16 @@ mod win_impl {
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-        LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+        GetForegroundWindow, GetMessageW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+        KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
         SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, GWLP_USERDATA, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-        IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
-        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_NCACTIVATE, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        UpdateLayeredWindow, GWLP_USERDATA, GWL_EXSTYLE, HTCLOSE, HTMINBUTTON, HWND_NOTOPMOST,
+        HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        ULW_ALPHA, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCLBUTTONDOWN,
+        WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     /// Global lock-free guard read by `main_overlay_subclass_proc` on the UI thread.
@@ -303,8 +327,8 @@ mod win_impl {
     // Logical DIP layout (matches Steam-style card with soft drop-shadow margin)
     const PAD: f32 = 10.0;
     const CARD_W: f32 = 282.0;
+    const OPACITY_STRIP_W: f32 = 34.0;
     const CARD_H: f32 = 198.0;
-    const WIN_W: f32 = CARD_W + PAD * 2.0; // 302 DIP
     const WIN_H: f32 = CARD_H + PAD * 2.0; // 218 DIP
     const CARD_R: f32 = 12.0;
 
@@ -312,6 +336,18 @@ mod win_impl {
     const ART_SIZE: f32 = 40.0;
     const ART_X: f32 = PAD + 14.0;
     const ART_Y: f32 = PAD + 44.0;
+
+    // Collapsible Opacity Toggle button placed cleanly right below the X button
+    const OP_BTN_L: f32 = PAD + CARD_W - 32.0;
+    const OP_BTN_T: f32 = PAD + 44.0;
+    const OP_BTN_R: f32 = PAD + CARD_W - 10.0;
+    const OP_BTN_B: f32 = PAD + 66.0;
+
+    // Vertical Opacity Slider Strip (shown on the far right when toggled open)
+    const OP_STRIP_L: f32 = PAD + CARD_W;
+    const OP_STRIP_CX: f32 = PAD + CARD_W + OPACITY_STRIP_W * 0.5;
+    const OP_Y_TOP: f32 = PAD + 40.0;
+    const OP_Y_BOT: f32 = PAD + 168.0;
 
     const SEEK_X1: f32 = PAD + 14.0;
     const SEEK_X2: f32 = PAD + CARD_W - 14.0;
@@ -335,6 +371,8 @@ mod win_impl {
         SearchBtn,
         ExpandBtn,
         CloseBtn,
+        OpacityToggleBtn,
+        OpacityBar,
         SeekBar,
         PrevBtn,
         PlayBtn,
@@ -349,6 +387,7 @@ mod win_impl {
         Window,
         Seek,
         Volume,
+        Opacity,
     }
 
     #[derive(Clone)]
@@ -399,6 +438,7 @@ mod win_impl {
         pending_cover: Mutex<Option<PendingCover>>,
         last_cover_url: Mutex<String>,
         config: Mutex<OverlayConfig>,
+        opacity_pct: AtomicU8,
         data_dir: PathBuf,
         overlay_hwnd: AtomicIsize,
         is_visible: AtomicBool,
@@ -423,12 +463,14 @@ mod win_impl {
                 .build()
                 .unwrap_or_else(|_| Client::new());
 
+            let init_opacity = cfg.opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
             Self {
                 shared: Arc::new(SharedState {
                     playback: Mutex::new(PlaybackSnapshot::default()),
                     pending_cover: Mutex::new(None),
                     last_cover_url: Mutex::new(String::new()),
                     config: Mutex::new(cfg),
+                    opacity_pct: AtomicU8::new(init_opacity),
                     data_dir,
                     overlay_hwnd: AtomicIsize::new(0),
                     is_visible: AtomicBool::new(false),
@@ -495,6 +537,25 @@ mod win_impl {
                 self.hide_overlay();
             }
             save_overlay_config(&self.shared.data_dir, &cfg);
+            cfg
+        }
+
+        pub fn set_opacity(&self, opacity: u8) -> OverlayConfig {
+            let clamped = opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+            self.shared.opacity_pct.store(clamped, Ordering::SeqCst);
+            let mut cfg = self.get_config();
+            cfg.opacity = clamped;
+            if let Ok(mut g) = self.shared.config.lock() {
+                *g = cfg.clone();
+            }
+            if self.shared.is_visible.load(Ordering::Relaxed) {
+                self.post_msg(WM_APP_REDRAW);
+            }
+            let dir = self.shared.data_dir.clone();
+            let cfg_clone = cfg.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                save_overlay_config(&dir, &cfg_clone);
+            });
             cfg
         }
 
@@ -897,6 +958,15 @@ mod win_impl {
                 WM_NCACTIVATE if wparam.0 != 0 => {
                     return DefSubclassProc(hwnd, msg, WPARAM(0), lparam);
                 }
+                WM_NCLBUTTONDOWN => {
+                    let hit = wparam.0 as u32;
+                    if hit == HTCLOSE || hit == HTMINBUTTON {
+                        // Bypass Windows 11 DWM modal close-button hang under WS_EX_NOACTIVATE:
+                        // trigger CloseRequested directly so MioTune hides cleanly to Tray!
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                }
                 _ => {}
             }
         }
@@ -934,7 +1004,11 @@ mod win_impl {
                 if let Ok(h) = win.hwnd() {
                     unsafe {
                         let hwnd = HWND(h.0 as *mut c_void);
-                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        }
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
@@ -945,6 +1019,9 @@ mod win_impl {
                 if let Ok(h) = win.hwnd() {
                     unsafe {
                         let hwnd = HWND(h.0 as *mut c_void);
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(
                             hwnd,
@@ -1037,6 +1114,7 @@ mod win_impl {
         fmt_artist: IDWriteTextFormat,
         fmt_time_left: IDWriteTextFormat,
         fmt_time_right: IDWriteTextFormat,
+        fmt_opacity_pct: IDWriteTextFormat,
         fmt_note: IDWriteTextFormat,
         surface: GdiSurface,
         cover_bitmap: Option<ID2D1Bitmap>,
@@ -1107,6 +1185,14 @@ mod win_impl {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
             )?;
+            let fmt_opacity_pct = make_text_format(
+                &dwrite_factory,
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                10.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
             let fmt_note = make_text_format(
                 &dwrite_factory,
                 w!("Segoe UI Symbol"),
@@ -1116,7 +1202,7 @@ mod win_impl {
                 false,
             )?;
 
-            let (px_w, px_h) = scaled_size(dpi);
+            let (px_w, px_h) = scaled_size(dpi, false);
             let surface = GdiSurface::new(px_w, px_h)?;
 
             Some(Self {
@@ -1130,6 +1216,7 @@ mod win_impl {
                 fmt_artist,
                 fmt_time_left,
                 fmt_time_right,
+                fmt_opacity_pct,
                 fmt_note,
                 surface,
                 cover_bitmap: None,
@@ -1143,8 +1230,8 @@ mod win_impl {
             }
         }
 
-        unsafe fn ensure_surface_dpi(&mut self, dpi: u32) {
-            let (px_w, px_h) = scaled_size(dpi);
+        unsafe fn ensure_surface_size(&mut self, dpi: u32, opacity_bar_open: bool) {
+            let (px_w, px_h) = scaled_size(dpi, opacity_bar_open);
             if self.surface.px_w != px_w || self.surface.px_h != px_h {
                 if let Some(s) = GdiSurface::new(px_w, px_h) {
                     self.surface = s;
@@ -1259,9 +1346,19 @@ mod win_impl {
     }
 
     #[inline]
-    fn scaled_size(dpi: u32) -> (i32, i32) {
+    fn card_total_w(opacity_bar_open: bool) -> f32 {
+        if opacity_bar_open {
+            CARD_W + OPACITY_STRIP_W
+        } else {
+            CARD_W
+        }
+    }
+
+    #[inline]
+    fn scaled_size(dpi: u32, opacity_bar_open: bool) -> (i32, i32) {
         let s = (dpi.max(96) as f32) / 96.0;
-        ((WIN_W * s).round() as i32, (WIN_H * s).round() as i32)
+        let win_w = card_total_w(opacity_bar_open) + PAD * 2.0;
+        ((win_w * s).round() as i32, (WIN_H * s).round() as i32)
     }
 
     #[inline]
@@ -1326,10 +1423,25 @@ mod win_impl {
         (l, t, r, b)
     }
 
-    fn hit_test(dip_x: f32, dip_y: f32) -> HitZone {
+    fn hit_test(dip_x: f32, dip_y: f32, opacity_bar_open: bool) -> HitZone {
+        let total_w = card_total_w(opacity_bar_open);
         // Outside card bounds
-        if !in_rect(dip_x, dip_y, PAD, PAD, PAD + CARD_W, PAD + CARD_H) {
+        if !in_rect(dip_x, dip_y, PAD, PAD, PAD + total_w, PAD + CARD_H) {
             return HitZone::None;
+        }
+        // Right-edge collapsible vertical opacity slider strip
+        if opacity_bar_open && dip_x >= OP_STRIP_L {
+            if in_rect(
+                dip_x,
+                dip_y,
+                OP_STRIP_L,
+                PAD + 28.0,
+                PAD + total_w,
+                PAD + CARD_H - 18.0,
+            ) {
+                return HitZone::OpacityBar;
+            }
+            return HitZone::OpacityToggleBtn;
         }
         let (cl, ct, cr, cb) = header_btn_rect(0);
         if in_rect(dip_x, dip_y, cl, ct, cr, cb) {
@@ -1345,6 +1457,10 @@ mod win_impl {
         }
         if dip_y <= PAD + HEADER_H {
             return HitZone::Drag;
+        }
+        // Opacity toggle button right below X
+        if in_rect(dip_x, dip_y, OP_BTN_L, OP_BTN_T, OP_BTN_R, OP_BTN_B) {
+            return HitZone::OpacityToggleBtn;
         }
         if in_rect(dip_x, dip_y, SEEK_X1 - 6.0, SEEK_Y - 11.0, SEEK_X2 + 6.0, SEEK_Y + 11.0) {
             return HitZone::SeekBar;
@@ -1372,6 +1488,7 @@ mod win_impl {
         app: AppHandle,
         res: OverlayResources,
         dpi: u32,
+        opacity_bar_open: bool,
         hot: HitZone,
         drag: DragMode,
         drag_start_cursor: POINT,
@@ -1381,6 +1498,7 @@ mod win_impl {
         seek_preview_secs: Option<f64>,
         last_drag_paint: Instant,
         last_vol_emit: Instant,
+        last_opacity_emit: Instant,
         last_drawn_sec: i64,
         last_drawn_playing: bool,
     }
@@ -1405,7 +1523,7 @@ mod win_impl {
         }
 
         unsafe fn paint(&mut self, hwnd: HWND) {
-            self.res.ensure_surface_dpi(self.dpi);
+            self.res.ensure_surface_size(self.dpi, self.opacity_bar_open);
             let snap = self
                 .shared
                 .playback
@@ -1444,7 +1562,13 @@ mod win_impl {
                 a: 0.0,
             }));
 
-            let _ = self.draw_card(&snap, cur_pos);
+            let opacity_pct = self
+                .shared
+                .opacity_pct
+                .load(Ordering::Relaxed)
+                .clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+
+            let _ = self.draw_card(&snap, cur_pos, opacity_pct);
 
             if self.res.rt.EndDraw(None, None).is_err() {
                 self.res.recreate_rt();
@@ -1457,10 +1581,13 @@ mod win_impl {
                 cy: self.res.surface.px_h,
             };
             let pt_src = POINT { x: 0, y: 0 };
+            let alpha_u8 = ((opacity_pct as f32 / 100.0) * 255.0)
+                .round()
+                .clamp(64.0, 255.0) as u8;
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha_u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let _ = UpdateLayeredWindow(
@@ -1477,8 +1604,14 @@ mod win_impl {
             let _ = ReleaseDC(None, screen_dc);
         }
 
-        unsafe fn draw_card(&self, snap: &PlaybackSnapshot, cur_pos: f64) -> windows::core::Result<()> {
+        unsafe fn draw_card(
+            &self,
+            snap: &PlaybackSnapshot,
+            cur_pos: f64,
+            opacity_pct: u8,
+        ) -> windows::core::Result<()> {
             let rt = &self.res.rt;
+            let total_w = card_total_w(self.opacity_bar_open);
 
             // 1. Soft layered outer drop shadow
             for (expand, dy, alpha) in [(7.0_f32, 3.0_f32, 0.08_f32), (4.0, 2.0, 0.14), (1.5, 1.0, 0.22)] {
@@ -1487,7 +1620,7 @@ mod win_impl {
                     rect: D2D_RECT_F {
                         left: PAD - expand,
                         top: PAD - expand + dy,
-                        right: PAD + CARD_W + expand,
+                        right: PAD + total_w + expand,
                         bottom: PAD + CARD_H + expand + dy,
                     },
                     radiusX: CARD_R + expand * 0.5,
@@ -1501,13 +1634,13 @@ mod win_impl {
                 rect: D2D_RECT_F {
                     left: PAD,
                     top: PAD,
-                    right: PAD + CARD_W,
+                    right: PAD + total_w,
                     bottom: PAD + CARD_H,
                 },
                 radiusX: CARD_R,
                 radiusY: CARD_R,
             };
-            let bg_brush = rt.CreateSolidColorBrush(&rgba(16, 18, 22, 0.92), None)?;
+            let bg_brush = rt.CreateSolidColorBrush(&rgba(16, 18, 22, 0.94), None)?;
             rt.FillRoundedRectangle(&card_rect, &bg_brush);
 
             // Subtle accent glow border + crisp neutral outer hairline
@@ -1519,7 +1652,7 @@ mod win_impl {
             let border_brush = rt.CreateSolidColorBrush(&border_color, None)?;
             rt.DrawRoundedRectangle(&card_rect, &border_brush, 1.0, None);
 
-            // 3. Header Bar + Divider
+            // 3. Header Bar + Divider (spans main player column)
             let div_brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None)?;
             rt.DrawLine(
                 D2D_POINT_2F { x: PAD + 1.0, y: PAD + HEADER_H },
@@ -1743,7 +1876,8 @@ mod win_impl {
             }
 
             let text_left = ART_X + ART_SIZE + 11.0;
-            let text_right = PAD + CARD_W - 14.0;
+            // Reserve clean space on right for the Opacity Toggle button right below X
+            let text_right = OP_BTN_L - 6.0;
             let title_u16: Vec<u16> = snap.title.encode_utf16().collect();
             let artist_u16: Vec<u16> = snap.artist.encode_utf16().collect();
             let artist_brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.58), None)?;
@@ -1774,6 +1908,40 @@ mod win_impl {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+
+            // Opacity Toggle Button (right below the X button)
+            let op_hot = self.hot == HitZone::OpacityToggleBtn;
+            if self.opacity_bar_open || op_hot {
+                let op_bg = if self.opacity_bar_open {
+                    rt.CreateSolidColorBrush(&rgba(255, 0, 51, 0.24), None)?
+                } else {
+                    rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14), None)?
+                };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: OP_BTN_L,
+                            top: OP_BTN_T,
+                            right: OP_BTN_R,
+                            bottom: OP_BTN_B,
+                        },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &op_bg,
+                );
+            }
+            let op_icon_brush = if self.opacity_bar_open || op_hot {
+                &icon_bright
+            } else {
+                &icon_muted
+            };
+            self.draw_contrast_icon(
+                (OP_BTN_L + OP_BTN_R) * 0.5,
+                (OP_BTN_T + OP_BTN_B) * 0.5,
+                5.0,
+                op_icon_brush,
+            )?;
 
             // 5. Seek Progress Bar (MioTune Red) + Time Labels
             let ratio = if snap.duration_secs > 0.0 {
@@ -2100,6 +2268,133 @@ mod win_impl {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
+            // 8. Collapsible Far-Right Vertical Opacity Slider Strip
+            if self.opacity_bar_open {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: OP_STRIP_L, y: PAD + 2.0 },
+                    D2D_POINT_2F { x: OP_STRIP_L, y: PAD + CARD_H - 2.0 },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+
+                // Top contrast icon
+                self.draw_contrast_icon(OP_STRIP_CX, PAD + 17.0, 4.8, &icon_muted)?;
+
+                // Vertical rail (top = 100%, bottom = 25%)
+                let op_ratio = ((opacity_pct as f32) - (MIN_OVERLAY_OPACITY as f32))
+                    / ((MAX_OVERLAY_OPACITY - MIN_OVERLAY_OPACITY) as f32);
+                let op_ratio = op_ratio.clamp(0.0, 1.0);
+                let op_thumb_y = OP_Y_BOT - (OP_Y_BOT - OP_Y_TOP) * op_ratio;
+
+                rt.DrawLine(
+                    D2D_POINT_2F { x: OP_STRIP_CX, y: OP_Y_TOP },
+                    D2D_POINT_2F { x: OP_STRIP_CX, y: OP_Y_BOT },
+                    &track_bg,
+                    4.0,
+                    &self.res.round_stroke,
+                );
+                if OP_Y_BOT - op_thumb_y > 0.5 {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: OP_STRIP_CX, y: OP_Y_BOT },
+                        D2D_POINT_2F { x: OP_STRIP_CX, y: op_thumb_y },
+                        &accent_brush,
+                        4.0,
+                        &self.res.round_stroke,
+                    );
+                }
+
+                let op_r = if self.hot == HitZone::OpacityBar || self.drag == DragMode::Opacity {
+                    6.4
+                } else {
+                    5.4
+                };
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: OP_STRIP_CX, y: op_thumb_y },
+                        radiusX: op_r + 2.6,
+                        radiusY: op_r + 2.6,
+                    },
+                    &thumb_glow,
+                );
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: OP_STRIP_CX, y: op_thumb_y },
+                        radiusX: op_r,
+                        radiusY: op_r,
+                    },
+                    &pure_white,
+                );
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: OP_STRIP_CX, y: op_thumb_y },
+                        radiusX: op_r,
+                        radiusY: op_r,
+                    },
+                    &accent_brush,
+                    1.8,
+                    None,
+                );
+
+                // Bottom numeric percentage (e.g. "85" or "100")
+                let op_u16: Vec<u16> = format!("{opacity_pct}").encode_utf16().collect();
+                rt.DrawText(
+                    &op_u16,
+                    &self.res.fmt_opacity_pct,
+                    &D2D_RECT_F {
+                        left: OP_STRIP_L + 1.0,
+                        top: OP_Y_BOT + 8.0,
+                        right: PAD + total_w - 1.0,
+                        bottom: PAD + CARD_H - 4.0,
+                    },
+                    &time_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            Ok(())
+        }
+
+        unsafe fn draw_contrast_icon(
+            &self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        ) -> windows::core::Result<()> {
+            self.res.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+                1.3,
+                None,
+            );
+            // Left filled semicircle using crisp polygon approximation
+            let geom = self.res.d2d_factory.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            let steps = 8usize;
+            let start_angle = std::f32::consts::FRAC_PI_2;
+            let end_angle = std::f32::consts::FRAC_PI_2 * 3.0;
+            let p0 = D2D_POINT_2F {
+                x: cx + r * start_angle.cos(),
+                y: cy + r * start_angle.sin(),
+            };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+            for i in 1..=steps {
+                let t = (i as f32) / (steps as f32);
+                let ang = start_angle + (end_angle - start_angle) * t;
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + r * ang.cos(),
+                    y: cy + r * ang.sin(),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.res.rt.FillGeometry(&geom, brush, None);
             Ok(())
         }
 
@@ -2150,6 +2445,53 @@ mod win_impl {
                 let _ = self.app.emit("miotune-overlay-volume", vol);
             }
         }
+
+        fn apply_opacity_from_dip(&mut self, dip_y: f32, force_emit: bool) {
+            let ratio = ((OP_Y_BOT - dip_y) / (OP_Y_BOT - OP_Y_TOP)).clamp(0.0, 1.0);
+            let span = (MAX_OVERLAY_OPACITY - MIN_OVERLAY_OPACITY) as f32;
+            let pct = ((MIN_OVERLAY_OPACITY as f32) + ratio * span)
+                .round()
+                .clamp(MIN_OVERLAY_OPACITY as f32, MAX_OVERLAY_OPACITY as f32) as u8;
+            self.set_opacity_live(pct, force_emit);
+        }
+
+        fn set_opacity_live(&mut self, pct: u8, force_emit: bool) {
+            let clamped = pct.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+            self.shared.opacity_pct.store(clamped, Ordering::SeqCst);
+            if let Ok(mut cfg) = self.shared.config.lock() {
+                cfg.opacity = clamped;
+            }
+            if force_emit || self.last_opacity_emit.elapsed() >= Duration::from_millis(32) {
+                self.last_opacity_emit = Instant::now();
+                let _ = self.app.emit("miotune-overlay-opacity", clamped);
+            }
+        }
+
+        unsafe fn toggle_opacity_bar(&mut self, hwnd: HWND) {
+            self.opacity_bar_open = !self.opacity_bar_open;
+            let (px_w, px_h) = scaled_size(self.dpi, self.opacity_bar_open);
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, px_w, px_h, SWP_NOACTIVATE);
+            }
+            self.paint(hwnd);
+        }
+    }
+
+    fn persist_opacity_async(shared: &Arc<SharedState>, opacity: u8) {
+        let cfg_to_save = {
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.opacity = opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+                cfg.clone()
+            } else {
+                return;
+            }
+        };
+        let dir = shared.data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            save_overlay_config(&dir, &cfg_to_save);
+        });
     }
 
     unsafe fn clamp_pos_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
@@ -2277,7 +2619,7 @@ mod win_impl {
             RegisterClassExW(&wc);
 
             let init_dpi = 96_u32;
-            let (init_w, init_h) = scaled_size(init_dpi);
+            let (init_w, init_h) = scaled_size(init_dpi, false);
             let (init_x, init_y) = initial_position(&shared, init_w, init_h);
 
             let Ok(hwnd) = CreateWindowExW(
@@ -2301,7 +2643,7 @@ mod win_impl {
                 let d = GetDpiForWindow(hwnd);
                 if d >= 96 { d } else { 96 }
             };
-            let (px_w, px_h) = scaled_size(actual_dpi);
+            let (px_w, px_h) = scaled_size(actual_dpi, false);
             let (pos_x, pos_y) = initial_position(&shared, px_w, px_h);
             let _ = SetWindowPos(
                 hwnd,
@@ -2323,6 +2665,7 @@ mod win_impl {
                 app,
                 res,
                 dpi: actual_dpi,
+                opacity_bar_open: false,
                 hot: HitZone::None,
                 drag: DragMode::None,
                 drag_start_cursor: POINT::default(),
@@ -2332,6 +2675,7 @@ mod win_impl {
                 seek_preview_secs: None,
                 last_drag_paint: Instant::now(),
                 last_vol_emit: Instant::now(),
+                last_opacity_emit: Instant::now(),
                 last_drawn_sec: -1,
                 last_drawn_playing: false,
             });
@@ -2379,7 +2723,7 @@ mod win_impl {
                 if dpi >= 96 && dpi != st.dpi {
                     st.dpi = dpi;
                 }
-                let (px_w, px_h) = scaled_size(st.dpi);
+                let (px_w, px_h) = scaled_size(st.dpi, st.opacity_bar_open);
                 let mut rc = RECT::default();
                 let (pos_x, pos_y) = if GetWindowRect(hwnd, &mut rc).is_ok() {
                     clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h)
@@ -2457,7 +2801,7 @@ mod win_impl {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 && new_dpi != st.dpi {
                     st.dpi = new_dpi;
-                    let (px_w, px_h) = scaled_size(new_dpi);
+                    let (px_w, px_h) = scaled_size(new_dpi, st.opacity_bar_open);
                     let mut rc = RECT::default();
                     if GetWindowRect(hwnd, &mut rc).is_ok() {
                         let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
@@ -2472,7 +2816,7 @@ mod win_impl {
             WM_SETCURSOR => {
                 let cursor_id = match st.drag {
                     DragMode::Window => IDC_SIZEALL,
-                    DragMode::Seek | DragMode::Volume => IDC_HAND,
+                    DragMode::Seek | DragMode::Volume | DragMode::Opacity => IDC_HAND,
                     DragMode::None => match st.hot {
                         HitZone::Drag => IDC_SIZEALL,
                         HitZone::None => IDC_ARROW,
@@ -2488,7 +2832,7 @@ mod win_impl {
                 let scale = (st.dpi.max(96) as f32) / 96.0;
                 let dip_x = (lparam_x(lparam) as f32) / scale;
                 let dip_y = (lparam_y(lparam) as f32) / scale;
-                let zone = hit_test(dip_x, dip_y);
+                let zone = hit_test(dip_x, dip_y, st.opacity_bar_open);
                 st.hot = zone;
 
                 match zone {
@@ -2503,6 +2847,16 @@ mod win_impl {
                             // Paint once with active red border; zero redraws during actual drag movement!
                             st.paint(hwnd);
                         }
+                    }
+                    HitZone::OpacityToggleBtn => {
+                        st.toggle_opacity_bar(hwnd);
+                    }
+                    HitZone::OpacityBar => {
+                        st.drag = DragMode::Opacity;
+                        SetCapture(hwnd);
+                        st.apply_opacity_from_dip(dip_y, true);
+                        st.last_drag_paint = Instant::now();
+                        st.paint(hwnd);
                     }
                     HitZone::SeekBar => {
                         if st.apply_seek_from_dip(dip_x).is_some() {
@@ -2591,7 +2945,7 @@ mod win_impl {
                         if GetCursorPos(&mut cur).is_ok() {
                             let nx = st.drag_start_win.x + (cur.x - st.drag_start_cursor.x);
                             let ny = st.drag_start_win.y + (cur.y - st.drag_start_cursor.y);
-                            let (px_w, px_h) = scaled_size(st.dpi);
+                            let (px_w, px_h) = scaled_size(st.dpi, st.opacity_bar_open);
                             let (cx, cy) = clamp_pos_to_monitor(nx, ny, px_w, px_h);
                             let _ = SetWindowPos(
                                 hwnd,
@@ -2623,11 +2977,20 @@ mod win_impl {
                             st.paint(hwnd);
                         }
                     }
+                    DragMode::Opacity => {
+                        let scale = (st.dpi.max(96) as f32) / 96.0;
+                        let dip_y = (lparam_y(lparam) as f32) / scale;
+                        st.apply_opacity_from_dip(dip_y, false);
+                        if st.last_drag_paint.elapsed() >= Duration::from_millis(14) {
+                            st.last_drag_paint = Instant::now();
+                            st.paint(hwnd);
+                        }
+                    }
                     DragMode::None => {
                         let scale = (st.dpi.max(96) as f32) / 96.0;
                         let dip_x = (lparam_x(lparam) as f32) / scale;
                         let dip_y = (lparam_y(lparam) as f32) / scale;
-                        let next_hot = hit_test(dip_x, dip_y);
+                        let next_hot = hit_test(dip_x, dip_y, st.opacity_bar_open);
                         if next_hot != st.hot {
                             st.hot = next_hot;
                             st.paint(hwnd);
@@ -2667,6 +3030,16 @@ mod win_impl {
                         st.apply_volume_from_dip(dip_x, true);
                         st.paint(hwnd);
                     }
+                    DragMode::Opacity => {
+                        st.drag = DragMode::None;
+                        let _ = ReleaseCapture();
+                        let scale = (st.dpi.max(96) as f32) / 96.0;
+                        let dip_y = (lparam_y(lparam) as f32) / scale;
+                        st.apply_opacity_from_dip(dip_y, true);
+                        let cur_op = st.shared.opacity_pct.load(Ordering::Relaxed);
+                        persist_opacity_async(&st.shared, cur_op);
+                        st.paint(hwnd);
+                    }
                     DragMode::None => {}
                 }
                 LRESULT(0)
@@ -2691,6 +3064,17 @@ mod win_impl {
             }
             WM_MOUSEWHEEL => {
                 let delta = wheel_delta(wparam);
+                if st.opacity_bar_open && st.hot == HitZone::OpacityBar {
+                    let cur = st.shared.opacity_pct.load(Ordering::Relaxed) as i32;
+                    let step = if delta > 0 { 5 } else { -5 };
+                    let next = (cur + step)
+                        .clamp(MIN_OVERLAY_OPACITY as i32, MAX_OVERLAY_OPACITY as i32)
+                        as u8;
+                    st.set_opacity_live(next, true);
+                    persist_opacity_async(&st.shared, next);
+                    st.paint(hwnd);
+                    return LRESULT(0);
+                }
                 let step = if delta > 0 { 0.05_f32 } else { -0.05_f32 };
                 let next_vol = if let Ok(mut pb) = st.shared.playback.lock() {
                     pb.volume = (pb.volume + step).clamp(0.0, 1.0);

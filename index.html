@@ -476,6 +476,21 @@
           <div id="overlay-shortcut-hint" class="modal-desc overlay-shortcut-hint">
             Click the shortcut box to change (requires Alt, Ctrl, or Shift + a key).
           </div>
+          <div class="overlay-opacity-row">
+            <div class="overlay-opacity-head">
+              <label for="overlay-opacity-slider" class="overlay-shortcut-label">Overlay Opacity</label>
+              <span id="overlay-opacity-val" class="overlay-opacity-val">92%</span>
+            </div>
+            <input
+              id="overlay-opacity-slider"
+              class="eq-slider overlay-opacity-slider"
+              type="range"
+              min="25"
+              max="100"
+              step="1"
+              value="92"
+            />
+          </div>
         </div>
 
         <!-- Lite UI Mode (Off by default, saved per device) -->
@@ -501,7 +516,7 @@
         <div class="settings-block">
           <div class="settings-row">
             <div>
-              <div class="settings-label">App Updates (v0.5.1)</div>
+              <div class="settings-label">App Updates (v0.5.2)</div>
               <div id="update-status-text" class="modal-desc">Auto-checks on startup</div>
             </div>
             <button id="check-update-btn" class="pill-btn" type="button">Check Now</button>

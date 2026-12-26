@@ -165,6 +165,7 @@ interface ReleaseUpdateInfo {
 interface OverlayConfig {
   enabled: boolean;
   shortcut: string;
+  opacity: number;
   x: number | null;
   y: number | null;
 }
@@ -377,6 +378,12 @@ const overlayShortcutResetBtn = document.getElementById(
 const overlayShortcutHint = document.getElementById(
   "overlay-shortcut-hint"
 ) as HTMLDivElement;
+const overlayOpacitySlider = document.getElementById(
+  "overlay-opacity-slider"
+) as HTMLInputElement;
+const overlayOpacityVal = document.getElementById(
+  "overlay-opacity-val"
+) as HTMLSpanElement;
 const overlayMiniBtn = document.getElementById(
   "overlay-mini-btn"
 ) as HTMLButtonElement;
@@ -766,12 +773,20 @@ function applySliderVolume(val: number, save = true, fromOverlay = false): void 
 let overlayConfig: OverlayConfig = {
   enabled: true,
   shortcut: "Alt+M",
+  opacity: 92,
   x: null,
   y: null,
 };
+let lastOpacityPushMs = 0;
 let isCapturingOverlayShortcut = false;
 let mainOpenedFromOverlay = false;
 let overlayTypingMode = false;
+
+function acquireOverlayTypingFocus(): void {
+  if (!mainOpenedFromOverlay || overlayTypingMode || ANDROID_MODE || !isTauriEnv()) return;
+  overlayTypingMode = true;
+  void invoke("overlay_main_set_typing", { typing: true }).catch(() => {});
+}
 
 function isTextInputElement(el: HTMLElement | null): boolean {
   if (!el) return false;
@@ -833,9 +848,14 @@ function syncOverlayState(): void {
 
 function renderOverlaySettingsUi(hintMsg?: string, isError = false): void {
   if (ANDROID_MODE) return;
+  const clampedOpacity = Math.max(25, Math.min(100, Math.round(overlayConfig.opacity ?? 92)));
+  overlayConfig.opacity = clampedOpacity;
   toggleOverlayEnabledBtn.setAttribute("aria-checked", String(overlayConfig.enabled));
   overlayShortcutBtn.disabled = !overlayConfig.enabled;
   overlayShortcutResetBtn.disabled = !overlayConfig.enabled;
+  overlayOpacitySlider.disabled = !overlayConfig.enabled;
+  overlayOpacitySlider.value = String(clampedOpacity);
+  overlayOpacityVal.textContent = `${clampedOpacity}%`;
   overlayShortcutBtn.classList.toggle("recording", isCapturingOverlayShortcut);
   overlayShortcutBtn.textContent = isCapturingOverlayShortcut
     ? "Press keys..."
@@ -850,6 +870,19 @@ function renderOverlaySettingsUi(hintMsg?: string, isError = false): void {
     overlayShortcutHint.textContent =
       "Click the shortcut box to change (requires Alt, Ctrl, or Shift + a key).";
   }
+}
+
+function pushOverlayOpacity(opacity: number, force = false): void {
+  if (ANDROID_MODE) return;
+  const clamped = Math.max(25, Math.min(100, Math.round(opacity)));
+  overlayConfig.opacity = clamped;
+  overlayOpacitySlider.value = String(clamped);
+  overlayOpacityVal.textContent = `${clamped}%`;
+  if (!isTauriEnv()) return;
+  const now = performance.now();
+  if (!force && now - lastOpacityPushMs < 24) return;
+  lastOpacityPushMs = now;
+  void invoke<OverlayConfig>("set_overlay_opacity", { opacity: clamped }).catch(() => {});
 }
 
 function stopOverlayShortcutCapture(): void {
@@ -3203,6 +3236,14 @@ function goHome(): void {
       }
     });
 
+    void listen<number>("miotune-overlay-opacity", (event) => {
+      const pct = Number(event.payload);
+      if (Number.isFinite(pct)) {
+        overlayConfig.opacity = Math.max(25, Math.min(100, Math.round(pct)));
+        renderOverlaySettingsUi();
+      }
+    });
+
     void listen<string>("miotune-overlay-main", (event) => {
       if (event.payload === "closed") {
         setOverlayMainUiMode(false, false);
@@ -3718,6 +3759,7 @@ async function openSettingsModal(): Promise<void> {
     instancesTextarea.value = list.join("\n");
     cacheStatsText.textContent = `${formatMb(stats.totalBytes)} / ${formatMb(stats.maxBytes)} (${stats.fileCount} tracks)`;
     settingsModal.classList.remove("hidden");
+    acquireOverlayTypingFocus();
   } catch (err) {
     showStatus(`Failed to load settings: ${String(err)}`, true);
   }
@@ -3725,7 +3767,11 @@ async function openSettingsModal(): Promise<void> {
 
 function closeSettingsModal(): void {
   stopOverlayShortcutCapture();
+  const wasOpen = !settingsModal.classList.contains("hidden");
   settingsModal.classList.add("hidden");
+  if (wasOpen && mainOpenedFromOverlay) {
+    releaseOverlayTypingFocus();
+  }
 }
 
 settingsBtn.addEventListener("click", () => void openSettingsModal());
@@ -3803,12 +3849,23 @@ toggleOverlayEnabledBtn.addEventListener("click", () => {
 overlayShortcutBtn.addEventListener("click", () => {
   if (!overlayConfig.enabled) return;
   isCapturingOverlayShortcut = !isCapturingOverlayShortcut;
+  if (isCapturingOverlayShortcut) {
+    acquireOverlayTypingFocus();
+  }
   renderOverlaySettingsUi();
 });
 
 overlayShortcutResetBtn.addEventListener("click", () => {
   stopOverlayShortcutCapture();
   void saveOverlaySettings(overlayConfig.enabled, "Alt+M");
+});
+
+overlayOpacitySlider.addEventListener("input", () => {
+  pushOverlayOpacity(Number(overlayOpacitySlider.value), false);
+});
+
+overlayOpacitySlider.addEventListener("change", () => {
+  pushOverlayOpacity(Number(overlayOpacitySlider.value), true);
 });
 
 overlayMiniBtn.addEventListener("click", () => {
@@ -3840,8 +3897,14 @@ if (!ANDROID_MODE && isTauriEnv()) {
             .catch(() => {});
         }
       } else if (overlayTypingMode) {
-        // Clicking inside autocomplete suggestions will fill & submit search itself
-        if (target?.closest("#suggestions-list")) return;
+        // Keep focus while interacting with autocomplete suggestions or open Settings/Playlist modals
+        if (
+          target?.closest("#suggestions-list") ||
+          target?.closest("#settings-modal") ||
+          target?.closest("#playlist-modal")
+        ) {
+          return;
+        }
         releaseOverlayTypingFocus();
       }
     },
@@ -3934,6 +3997,14 @@ if (isTauriEnv()) {
       const vol = Number(event.payload);
       if (Number.isFinite(vol)) {
         applySliderVolume(vol, true, true);
+      }
+    });
+
+    void listen<number>("miotune-overlay-opacity", (event) => {
+      const pct = Number(event.payload);
+      if (Number.isFinite(pct)) {
+        overlayConfig.opacity = Math.max(25, Math.min(100, Math.round(pct)));
+        renderOverlaySettingsUi();
       }
     });
 
