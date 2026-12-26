@@ -548,6 +548,22 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("miotune", |ctx, request, responder| {
+            if request.method() == tauri::http::Method::OPTIONS {
+                let preflight = tauri::http::Response::builder()
+                    .status(204)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "Range")
+                    .header(
+                        "Access-Control-Expose-Headers",
+                        "Content-Range, Accept-Ranges, Content-Length",
+                    )
+                    .body(Vec::new())
+                    .unwrap();
+                responder.respond(preflight);
+                return;
+            }
+
             let app_handle = ctx.app_handle().clone();
             let key = request
                 .uri()
@@ -572,7 +588,11 @@ pub fn run() {
                         .header("Content-Type", slice.mime_type)
                         .header("Accept-Ranges", "bytes")
                         .header("Content-Length", slice.data.len().to_string())
-                        .header("Access-Control-Allow-Origin", "*");
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "Content-Range, Accept-Ranges, Content-Length",
+                        );
 
                     if slice.is_partial {
                         resp = resp.header(
@@ -590,6 +610,7 @@ pub fn run() {
                 } else {
                     tauri::http::Response::builder()
                         .status(404)
+                        .header("Access-Control-Allow-Origin", "*")
                         .body(b"Track not available".to_vec())
                         .unwrap()
                 };

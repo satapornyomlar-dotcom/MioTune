@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { onBackButtonPress, exit as exitApp } from "@tauri-apps/api/app";
 import { check as checkDesktopUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 type BitrateQuality = "low" | "normal";
+type SoundPreset = "off" | "clear" | "car" | "warm" | "custom";
 type ActiveView =
   | "home"
   | "liked"
@@ -156,8 +158,52 @@ interface PlayOptions {
   fromAutoplay?: boolean;
 }
 
+interface AudioFxState {
+  preset: SoundPreset;
+  antiClip: boolean;
+  bass: number;
+  mid: number;
+  treble: number;
+}
+
 const VOLUME_STORAGE_KEY = "miotune_volume_slider";
 const LAST_TRACK_STORAGE_KEY = "miotune_last_track";
+const AUDIO_FX_STORAGE_KEY = "miotune_audio_fx_v1";
+const LITE_UI_STORAGE_KEY = "miotune_lite_ui_v1";
+
+const SOUND_PRESETS: Record<
+  Exclude<SoundPreset, "custom">,
+  { bass: number; mid: number; treble: number; antiClip: boolean; desc: string }
+> = {
+  off: {
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    antiClip: false,
+    desc: "Original audio — zero extra CPU usage",
+  },
+  clear: {
+    bass: -1,
+    mid: 2,
+    treble: 3,
+    antiClip: true,
+    desc: "Clear Vocal — boosts voice & highs, trims muddy bass",
+  },
+  car: {
+    bass: -2,
+    mid: 1,
+    treble: 1,
+    antiClip: true,
+    desc: "Car Mode — trims door-rattling sub-bass + Anti-Clip ON",
+  },
+  warm: {
+    bass: 3,
+    mid: 0,
+    treble: 1,
+    antiClip: true,
+    desc: "Warm Bass — fuller low-end with soft clip protection",
+  },
+};
 
 const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -214,6 +260,8 @@ const bitrateLowBtn = document.getElementById("bitrate-low") as HTMLButtonElemen
 const bitrateNormalBtn = document.getElementById("bitrate-normal") as HTMLButtonElement;
 
 const audioEl = document.getElementById("audio-el") as HTMLAudioElement;
+const progressWrap = document.getElementById("progress-wrap") as HTMLDivElement;
+const seekTooltip = document.getElementById("seek-tooltip") as HTMLDivElement;
 const seekBar = document.getElementById("seek-bar") as HTMLInputElement;
 const volumeBar = document.getElementById("volume-bar") as HTMLInputElement;
 const muteBtn = document.getElementById("mute-btn") as HTMLButtonElement;
@@ -258,6 +306,23 @@ const plModalNewName = document.getElementById("pl-modal-new-name") as HTMLInput
 
 const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement;
 const settingsModal = document.getElementById("settings-modal") as HTMLDivElement;
+const settingsLiteBadge = document.getElementById("settings-lite-badge") as HTMLSpanElement;
+const soundDescEl = document.getElementById("sound-desc") as HTMLDivElement;
+const soundResetBtn = document.getElementById("sound-reset-btn") as HTMLButtonElement;
+const soundPresetsEl = document.getElementById("sound-presets") as HTMLDivElement;
+const toggleAntiClipBtn = document.getElementById("toggle-anticlip") as HTMLButtonElement;
+const eqSummaryEl = document.getElementById("eq-summary") as HTMLSpanElement;
+const eqBassSlider = document.getElementById("eq-bass") as HTMLInputElement;
+const eqMidSlider = document.getElementById("eq-mid") as HTMLInputElement;
+const eqTrebleSlider = document.getElementById("eq-treble") as HTMLInputElement;
+const eqBassVal = document.getElementById("eq-bass-val") as HTMLSpanElement;
+const eqMidVal = document.getElementById("eq-mid-val") as HTMLSpanElement;
+const eqTrebleVal = document.getElementById("eq-treble-val") as HTMLSpanElement;
+const toggleLiteUiBtn = document.getElementById("toggle-lite-ui") as HTMLButtonElement;
+const advToggleBtn = document.getElementById("adv-toggle") as HTMLButtonElement;
+const advToggleLabel = document.getElementById("adv-toggle-label") as HTMLSpanElement;
+const advChevron = document.getElementById("adv-chevron") as HTMLSpanElement;
+const advContent = document.getElementById("adv-content") as HTMLDivElement;
 const updateStatusText = document.getElementById("update-status-text") as HTMLDivElement;
 const checkUpdateBtn = document.getElementById("check-update-btn") as HTMLButtonElement;
 const cacheStatsText = document.getElementById("cache-stats-text") as HTMLDivElement;
@@ -266,6 +331,11 @@ const instancesTextarea = document.getElementById("instances-textarea") as HTMLT
 const modalClose = document.getElementById("modal-close") as HTMLButtonElement;
 const modalCancel = document.getElementById("modal-cancel") as HTMLButtonElement;
 const modalSave = document.getElementById("modal-save") as HTMLButtonElement;
+
+if (ANDROID_MODE) {
+  searchInput.placeholder = "Search songs, artists...";
+  advToggleLabel.textContent = "Advanced · Piped Fallback";
+}
 
 let quality: BitrateQuality = "normal";
 let activeView: ActiveView = "home";
@@ -297,6 +367,7 @@ let recoveredTrackId: string | null = null;
 const recentPlayedIds: string[] = [];
 
 let trackMenuTarget: Track | null = null;
+let trackMenuAnchor: HTMLElement | null = null;
 let playlistModalTrack: Track | null = null;
 let toastTimer: number | null = null;
 
@@ -329,6 +400,264 @@ function loadSavedSliderVolume(): number {
 
 let sliderVolume = loadSavedSliderVolume();
 let lastNonZeroSlider = sliderVolume > 0 ? sliderVolume : 0.45;
+
+/* ================= Sound Enhancement (Lazy Web Audio API) & Lite UI ================= */
+
+function clampEqDb(val: unknown): number {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-6, Math.min(6, n));
+}
+
+function loadAudioFx(): AudioFxState {
+  const defaults: AudioFxState = {
+    preset: "off",
+    antiClip: false,
+    bass: 0,
+    mid: 0,
+    treble: 0,
+  };
+  try {
+    const raw = localStorage.getItem(AUDIO_FX_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<AudioFxState>;
+    const validPresets: SoundPreset[] = ["off", "clear", "car", "warm", "custom"];
+    const preset: SoundPreset =
+      parsed.preset && validPresets.includes(parsed.preset) ? parsed.preset : "off";
+    return {
+      preset,
+      antiClip: Boolean(parsed.antiClip),
+      bass: clampEqDb(parsed.bass),
+      mid: clampEqDb(parsed.mid),
+      treble: clampEqDb(parsed.treble),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveAudioFx(state: AudioFxState): void {
+  try {
+    localStorage.setItem(AUDIO_FX_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadLiteUi(): boolean {
+  try {
+    return localStorage.getItem(LITE_UI_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+let audioFx: AudioFxState = loadAudioFx();
+let liteUiEnabled: boolean = loadLiteUi();
+
+let audioCtx: AudioContext | null = null;
+let audioSourceNode: MediaElementAudioSourceNode | null = null;
+let hpFilterNode: BiquadFilterNode | null = null;
+let bassFilterNode: BiquadFilterNode | null = null;
+let midFilterNode: BiquadFilterNode | null = null;
+let trebleFilterNode: BiquadFilterNode | null = null;
+let preampNode: GainNode | null = null;
+let limiterNode: DynamicsCompressorNode | null = null;
+let audioGraphUnavailable = false;
+
+function isAudioFxActive(fx: AudioFxState): boolean {
+  return (
+    fx.preset !== "off" ||
+    fx.antiClip ||
+    fx.bass !== 0 ||
+    fx.mid !== 0 ||
+    fx.treble !== 0
+  );
+}
+
+function fmtDb(v: number): string {
+  return `${v > 0 ? "+" : ""}${v} dB`;
+}
+
+function syncAudioFxUi(): void {
+  eqBassSlider.value = String(audioFx.bass);
+  eqMidSlider.value = String(audioFx.mid);
+  eqTrebleSlider.value = String(audioFx.treble);
+  eqBassVal.textContent = fmtDb(audioFx.bass);
+  eqMidVal.textContent = fmtDb(audioFx.mid);
+  eqTrebleVal.textContent = fmtDb(audioFx.treble);
+  eqSummaryEl.textContent = `${audioFx.bass > 0 ? "+" : ""}${audioFx.bass} / ${
+    audioFx.mid > 0 ? "+" : ""
+  }${audioFx.mid} / ${audioFx.treble > 0 ? "+" : ""}${audioFx.treble} dB`;
+
+  toggleAntiClipBtn.setAttribute("aria-checked", String(audioFx.antiClip));
+
+  const active = isAudioFxActive(audioFx);
+  soundResetBtn.classList.toggle("hidden", !active);
+
+  if (audioFx.preset === "custom") {
+    soundDescEl.textContent = audioFx.antiClip
+      ? "Custom EQ + Anti-Clip Limiter (real-time)"
+      : "Custom EQ — live real-time tuning";
+  } else {
+    soundDescEl.textContent = SOUND_PRESETS[audioFx.preset].desc;
+  }
+
+  soundPresetsEl.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.preset === audioFx.preset);
+  });
+}
+
+function ensureAudioGraph(): boolean {
+  if (audioGraphUnavailable) return false;
+  if (audioCtx && audioSourceNode) return true;
+
+  try {
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) {
+      audioGraphUnavailable = true;
+      return false;
+    }
+
+    const ctx = new AudioCtxCtor();
+    const src = ctx.createMediaElementSource(audioEl);
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 10;
+    hp.Q.value = 0.7;
+
+    const bass = ctx.createBiquadFilter();
+    bass.type = "lowshelf";
+    bass.frequency.value = 120;
+
+    const mid = ctx.createBiquadFilter();
+    mid.type = "peaking";
+    mid.frequency.value = 1800;
+    mid.Q.value = 0.9;
+
+    const treble = ctx.createBiquadFilter();
+    treble.type = "highshelf";
+    treble.frequency.value = 6500;
+
+    const preamp = ctx.createGain();
+    preamp.gain.value = 1.0;
+
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = 0;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 1;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.1;
+
+    src.connect(hp);
+    hp.connect(bass);
+    bass.connect(mid);
+    mid.connect(treble);
+    treble.connect(preamp);
+    preamp.connect(limiter);
+    limiter.connect(ctx.destination);
+
+    audioCtx = ctx;
+    audioSourceNode = src;
+    hpFilterNode = hp;
+    bassFilterNode = bass;
+    midFilterNode = mid;
+    trebleFilterNode = treble;
+    preampNode = preamp;
+    limiterNode = limiter;
+    return true;
+  } catch {
+    audioGraphUnavailable = true;
+    return false;
+  }
+}
+
+function resumeAudioCtxIfNeeded(): void {
+  if (audioCtx && audioCtx.state === "suspended") {
+    void audioCtx.resume().catch(() => {});
+  }
+}
+
+function applyAudioFx(save = true, allowCreate = true): void {
+  syncAudioFxUi();
+  if (save) saveAudioFx(audioFx);
+
+  const active = isAudioFxActive(audioFx);
+  if (!active && !audioCtx) {
+    // Pure zero-overhead path: AudioContext is never created when Off!
+    return;
+  }
+
+  if (active && !audioCtx) {
+    if (!allowCreate) return;
+    if (!ensureAudioGraph()) return;
+  }
+
+  if (
+    !audioCtx ||
+    !hpFilterNode ||
+    !bassFilterNode ||
+    !midFilterNode ||
+    !trebleFilterNode ||
+    !preampNode ||
+    !limiterNode
+  ) {
+    return;
+  }
+
+  const now = audioCtx.currentTime;
+  const smooth = 0.02;
+
+  const hpFreq =
+    audioFx.preset === "car" ? 55 : audioFx.preset === "clear" ? 40 : 10;
+  hpFilterNode.frequency.setTargetAtTime(hpFreq, now, smooth);
+  bassFilterNode.gain.setTargetAtTime(audioFx.bass, now, smooth);
+  midFilterNode.gain.setTargetAtTime(audioFx.mid, now, smooth);
+  trebleFilterNode.gain.setTargetAtTime(audioFx.treble, now, smooth);
+
+  // Automatic headroom trim prevents digital clipping when EQ bands are boosted
+  const maxBoost = Math.max(0, audioFx.bass, audioFx.mid, audioFx.treble);
+  let trimDb = 0;
+  if (audioFx.antiClip) {
+    trimDb = -Math.max(1.5, maxBoost * 0.75);
+  } else if (maxBoost > 0) {
+    trimDb = -(maxBoost * 0.6);
+  }
+  preampNode.gain.setTargetAtTime(Math.pow(10, trimDb / 20), now, smooth);
+
+  if (audioFx.antiClip) {
+    limiterNode.threshold.setTargetAtTime(-6, now, smooth);
+    limiterNode.knee.setTargetAtTime(10, now, smooth);
+    limiterNode.ratio.setTargetAtTime(10, now, smooth);
+    limiterNode.attack.setTargetAtTime(0.003, now, smooth);
+    limiterNode.release.setTargetAtTime(0.12, now, smooth);
+  } else {
+    limiterNode.threshold.setTargetAtTime(0, now, smooth);
+    limiterNode.knee.setTargetAtTime(0, now, smooth);
+    limiterNode.ratio.setTargetAtTime(1, now, smooth);
+    limiterNode.attack.setTargetAtTime(0.003, now, smooth);
+    limiterNode.release.setTargetAtTime(0.1, now, smooth);
+  }
+
+  resumeAudioCtxIfNeeded();
+}
+
+function applyLiteUi(enabled: boolean, save = true): void {
+  liteUiEnabled = enabled;
+  document.body.classList.toggle("lite-ui", enabled);
+  toggleLiteUiBtn.setAttribute("aria-checked", String(enabled));
+  settingsLiteBadge.classList.toggle("hidden", !enabled);
+  if (save) {
+    try {
+      localStorage.setItem(LITE_UI_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
 
 function applySliderVolume(val: number, save = true): void {
   if (ANDROID_MODE) {
@@ -377,6 +706,11 @@ function restoreLastTrack(): void {
       npThumb.classList.remove("hidden");
     }
     timeDisplay.textContent = `0:00 / ${formatTime(saved.durationSecs)}`;
+    if (saved.durationSecs > 0) {
+      seekBar.max = String(saved.durationSecs);
+      seekBar.value = "0";
+      updateSeekFill(0, saved.durationSecs);
+    }
     updateLikeButtonUi();
   } catch {
     // Ignore corrupt data
@@ -472,8 +806,22 @@ function smartShuffleTracks(tracks: Track[]): Track[] {
   return head.concat(tail);
 }
 
+function isTopLevelView(view: ActiveView): boolean {
+  return (
+    view === "home" ||
+    view === "liked" ||
+    view === "upnext" ||
+    view === "playlists" ||
+    view === "results"
+  );
+}
+
 function navigateTo(view: ActiveView, pushHistory = true): void {
-  if (pushHistory && activeView !== view) {
+  closeTrackMenu();
+  morePopover.classList.add("hidden");
+  if (isTopLevelView(view)) {
+    viewHistory.length = 0;
+  } else if (pushHistory && activeView !== view) {
     viewHistory.push(activeView);
     if (viewHistory.length > 20) viewHistory.shift();
   }
@@ -483,6 +831,8 @@ function navigateTo(view: ActiveView, pushHistory = true): void {
 }
 
 function navigateBack(): void {
+  closeTrackMenu();
+  morePopover.classList.add("hidden");
   const prev = viewHistory.pop() || "home";
   activeView = prev;
   contentEl.scrollTop = 0;
@@ -656,20 +1006,33 @@ checkUpdateBtn.addEventListener("click", () => {
 function closeTrackMenu(): void {
   trackMenu.classList.add("hidden");
   trackMenuTarget = null;
+  trackMenuAnchor = null;
 }
 
 function openTrackMenu(track: Track, anchor: HTMLElement): void {
+  // Tapping the same ⋮ button toggles the menu closed cleanly
+  if (!trackMenu.classList.contains("hidden") && trackMenuAnchor === anchor) {
+    closeTrackMenu();
+    return;
+  }
+
+  morePopover.classList.add("hidden");
   trackMenuTarget = track;
+  trackMenuAnchor = anchor;
   tmToggleLike.textContent = isTrackLiked(track.id) ? "Remove Like" : "Like";
   tmOpenArtist.classList.toggle("hidden", !track.artistId);
 
   trackMenu.classList.remove("hidden");
   const rect = anchor.getBoundingClientRect();
-  const menuWidth = 184;
-  const menuHeight = track.artistId ? 156 : 120;
+  const menuWidth = trackMenu.offsetWidth || 184;
+  const menuHeight = trackMenu.offsetHeight || (track.artistId ? 160 : 124);
+  const playerBarHeight =
+    (document.querySelector(".player-bar") as HTMLElement | null)?.offsetHeight || 78;
+  const maxBottom = window.innerHeight - playerBarHeight - 8;
+
   const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
   const top =
-    rect.bottom + menuHeight + 8 > window.innerHeight
+    rect.bottom + menuHeight + 6 > maxBottom
       ? Math.max(8, rect.top - menuHeight - 6)
       : rect.bottom + 6;
 
@@ -875,6 +1238,14 @@ async function openAlbumPage(albumId: string): Promise<void> {
   }
 }
 
+function syncPlayingRowHighlight(): void {
+  const activeId = currentTrack?.id ?? null;
+  const rows = mainViewEl.querySelectorAll<HTMLElement>(".track-row[data-track-id]");
+  rows.forEach((row) => {
+    row.classList.toggle("playing", activeId !== null && row.dataset.trackId === activeId);
+  });
+}
+
 function createTrackRow(
   track: Track,
   onClick?: () => void,
@@ -882,6 +1253,7 @@ function createTrackRow(
 ): HTMLDivElement {
   const row = document.createElement("div");
   row.className = "track-row";
+  row.dataset.trackId = track.id;
   row.setAttribute("role", "button");
   row.tabIndex = 0;
   if (currentTrack && currentTrack.id === track.id) {
@@ -893,6 +1265,7 @@ function createTrackRow(
   img.src = track.thumbnail || "";
   img.alt = "";
   img.loading = "lazy";
+  img.decoding = "async";
 
   const info = document.createElement("div");
   info.className = "track-info";
@@ -1148,7 +1521,7 @@ function renderView(): void {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "top-artist-card";
-      card.innerHTML = `<img class="top-artist-avatar" src="${artist.thumbnail}" alt="" /><div><div class="top-artist-name"></div><div class="top-artist-sub"></div></div>`;
+      card.innerHTML = `<img class="top-artist-avatar" src="${artist.thumbnail}" alt="" loading="lazy" decoding="async" /><div><div class="top-artist-name"></div><div class="top-artist-sub"></div></div>`;
       (card.querySelector(".top-artist-name") as HTMLDivElement).textContent = artist.name;
       (card.querySelector(".top-artist-sub") as HTMLDivElement).textContent =
         artist.subtitle || "Artist";
@@ -1276,7 +1649,7 @@ function renderView(): void {
         const card = document.createElement("button");
         card.type = "button";
         card.className = "media-card";
-        card.innerHTML = `<img class="media-card-img" src="${alb.thumbnail}" alt="" loading="lazy" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
+        card.innerHTML = `<img class="media-card-img" src="${alb.thumbnail}" alt="" loading="lazy" decoding="async" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
         (card.querySelector(".media-card-title") as HTMLDivElement).textContent = alb.title;
         (card.querySelector(".media-card-sub") as HTMLDivElement).textContent = alb.subtitle;
         card.addEventListener("click", () => void openAlbumPage(alb.id));
@@ -1297,7 +1670,7 @@ function renderView(): void {
         const card = document.createElement("button");
         card.type = "button";
         card.className = "media-card";
-        card.innerHTML = `<img class="media-card-img circle" src="${rel.thumbnail}" alt="" loading="lazy" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
+        card.innerHTML = `<img class="media-card-img circle" src="${rel.thumbnail}" alt="" loading="lazy" decoding="async" /><div class="media-card-title"></div><div class="media-card-sub"></div>`;
         (card.querySelector(".media-card-title") as HTMLDivElement).textContent = rel.name;
         (card.querySelector(".media-card-sub") as HTMLDivElement).textContent = rel.subtitle;
         card.addEventListener("click", () => void openArtistPage(rel.id));
@@ -1422,6 +1795,8 @@ function renderView(): void {
         img.className = "playlist-cover";
         img.src = coverThumb;
         img.alt = "";
+        img.loading = "lazy";
+        img.decoding = "async";
         card.appendChild(img);
       } else {
         const placeholder = document.createElement("div");
@@ -1764,7 +2139,8 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   }
   updateLikeButtonUi();
   updateSeekFill(0, 1);
-  renderView();
+  if (activeView === "upnext") renderView();
+  else syncPlayingRowHighlight();
 
   try {
     const payload = await invoke<PlaybackPayload>("get_audio_stream", {
@@ -1800,13 +2176,23 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     streamBadge.classList.toggle("cached", cached);
 
     const sep = playbackUrl.includes("?") ? "&" : "?";
+    if (selection.track.durationSecs > 0) {
+      seekBar.max = String(selection.track.durationSecs);
+      seekBar.value = "0";
+      updateSeekFill(0, selection.track.durationSecs);
+    }
     audioEl.src = `${playbackUrl}${sep}r=${reqSeq}`;
     audioEl.load();
+    if (isAudioFxActive(audioFx)) {
+      applyAudioFx(false, true);
+    }
     await audioEl.play();
+    resumeAudioCtxIfNeeded();
     recoveredTrackId = null;
     setPlayIcon(true);
     hideStatus();
-    renderView();
+    if (activeView === "upnext") renderView();
+    else syncPlayingRowHighlight();
 
     void populateUpNextAndPrefetch(selection.track.id);
   } catch (err) {
@@ -1881,6 +2267,7 @@ async function populateUpNextAndPrefetch(videoId: string): Promise<void> {
 }
 
 function togglePlay(): void {
+  resumeAudioCtxIfNeeded();
   if (!currentAudioLoaded && currentTrack) {
     // Resume last session track on first Play click!
     void playTrack(currentTrack, { resetQueue: upNextQueue.length === 0 });
@@ -1977,9 +2364,10 @@ function renderSuggestions(): void {
     span.textContent = text;
     btn.appendChild(span);
 
-    btn.addEventListener("mousedown", (e) => {
+    btn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       searchInput.value = text;
+      searchInput.blur();
       hideSuggestions();
       void handleSearch(text);
     });
@@ -2064,6 +2452,7 @@ searchInput.addEventListener("blur", () => window.setTimeout(hideSuggestions, 12
 
 searchForm.addEventListener("submit", (e) => {
   e.preventDefault();
+  searchInput.blur();
   hideSuggestions();
   void handleSearch(searchInput.value);
 });
@@ -2138,10 +2527,43 @@ moreBtn.addEventListener("click", (e) => {
   morePopover.classList.toggle("hidden");
 });
 
-document.addEventListener("click", () => {
-  morePopover.classList.add("hidden");
-  closeTrackMenu();
+// Close context menus immediately on any outside tap/click (works reliably on Android touch & Desktop)
+document.addEventListener("pointerdown", (e) => {
+  const target = e.target as Node | null;
+  if (!trackMenu.classList.contains("hidden")) {
+    const insideMenu = target ? trackMenu.contains(target) : false;
+    const onAnchor = target && trackMenuAnchor ? trackMenuAnchor.contains(target) : false;
+    if (!insideMenu && !onAnchor) {
+      closeTrackMenu();
+    }
+  }
+  if (!morePopover.classList.contains("hidden")) {
+    const insideMore = target ? morePopover.contains(target) : false;
+    const onMoreBtn = target ? moreBtn.contains(target) : false;
+    if (!insideMore && !onMoreBtn) {
+      morePopover.classList.add("hidden");
+    }
+  }
 });
+
+// Close floating menus immediately when scrolling or rotating screen so they never float over content
+contentEl.addEventListener(
+  "scroll",
+  () => {
+    if (!trackMenu.classList.contains("hidden")) closeTrackMenu();
+    if (!morePopover.classList.contains("hidden")) morePopover.classList.add("hidden");
+  },
+  { passive: true }
+);
+
+window.addEventListener(
+  "resize",
+  () => {
+    if (!trackMenu.classList.contains("hidden")) closeTrackMenu();
+    if (!morePopover.classList.contains("hidden")) morePopover.classList.add("hidden");
+  },
+  { passive: true }
+);
 
 popoverLikedBtn.addEventListener("click", () => {
   morePopover.classList.add("hidden");
@@ -2154,7 +2576,14 @@ popoverSettingsBtn.addEventListener("click", () => {
   void openSettingsModal();
 });
 
-audioEl.addEventListener("play", () => setPlayIcon(true));
+audioEl.addEventListener("play", () => {
+  setPlayIcon(true);
+  if (isAudioFxActive(audioFx)) {
+    applyAudioFx(false, true);
+  } else {
+    resumeAudioCtxIfNeeded();
+  }
+});
 audioEl.addEventListener("pause", () => setPlayIcon(false));
 audioEl.addEventListener("ended", () => void playNext(true));
 audioEl.addEventListener("error", () => {
@@ -2172,9 +2601,32 @@ audioEl.addEventListener("error", () => {
     });
 });
 
+function getActiveDuration(): number {
+  if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+    return audioEl.duration;
+  }
+  return currentTrack?.durationSecs || 0;
+}
+
+function showSeekTooltip(secs: number, ratio: number): void {
+  const clampedRatio = Math.min(1, Math.max(0, ratio));
+  const barWidth = progressWrap.clientWidth || window.innerWidth;
+  const halfPill = Math.max(24, (seekTooltip.offsetWidth || 50) / 2);
+  const rawX = clampedRatio * barWidth;
+  const clampedX = Math.max(halfPill + 6, Math.min(barWidth - halfPill - 6, rawX));
+  seekTooltip.textContent = formatTime(secs);
+  seekTooltip.style.left = `${clampedX}px`;
+  seekTooltip.classList.remove("hidden");
+}
+
+function hideSeekTooltip(): void {
+  seekTooltip.classList.add("hidden");
+  seekBar.classList.remove("is-seeking");
+}
+
 audioEl.addEventListener("timeupdate", () => {
   if (isSeeking) return;
-  const duration = audioEl.duration || currentTrack?.durationSecs || 0;
+  const duration = getActiveDuration();
   if (duration > 0) {
     seekBar.max = String(duration);
     seekBar.value = String(audioEl.currentTime);
@@ -2183,15 +2635,60 @@ audioEl.addEventListener("timeupdate", () => {
   timeDisplay.textContent = `${formatTime(audioEl.currentTime)} / ${formatTime(duration)}`;
 });
 
-seekBar.addEventListener("input", () => {
-  isSeeking = true;
-  updateSeekFill(Number(seekBar.value), Number(seekBar.max) || 1);
+// Desktop hover preview tooltip along seek bar (YouTube Music style)
+progressWrap.addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse" || isSeeking) return;
+  const dur = getActiveDuration();
+  if (dur <= 0) return;
+  const rect = progressWrap.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  showSeekTooltip(ratio * dur, ratio);
 });
 
-seekBar.addEventListener("change", () => {
-  audioEl.currentTime = Number(seekBar.value);
-  isSeeking = false;
+progressWrap.addEventListener("pointerleave", () => {
+  if (!isSeeking) hideSeekTooltip();
 });
+
+seekBar.addEventListener("pointerdown", (e) => {
+  const dur = getActiveDuration();
+  if (dur <= 0) return;
+  isSeeking = true;
+  seekBar.classList.add("is-seeking");
+  const rect = progressWrap.getBoundingClientRect();
+  if (rect.width > 0) {
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    showSeekTooltip(ratio * dur, ratio);
+  }
+});
+
+seekBar.addEventListener("input", () => {
+  const dur = getActiveDuration();
+  isSeeking = true;
+  seekBar.classList.add("is-seeking");
+  const val = Number(seekBar.value);
+  const max = Number(seekBar.max) || dur || 1;
+  updateSeekFill(val, max);
+  if (dur > 0) {
+    timeDisplay.textContent = `${formatTime(val)} / ${formatTime(max)}`;
+    showSeekTooltip(val, val / max);
+  }
+});
+
+function commitSeekAndHide(): void {
+  if (!isSeeking) return;
+  if (currentAudioLoaded && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+    audioEl.currentTime = Number(seekBar.value);
+  }
+  isSeeking = false;
+  hideSeekTooltip();
+}
+
+seekBar.addEventListener("change", commitSeekAndHide);
+seekBar.addEventListener("touchend", commitSeekAndHide, { passive: true });
+seekBar.addEventListener("touchcancel", commitSeekAndHide, { passive: true });
+window.addEventListener("pointerup", commitSeekAndHide);
+window.addEventListener("pointercancel", commitSeekAndHide);
 
 /* ================= In-App Keyboard Shortcuts (Focused Window Only) ================= */
 window.addEventListener("keydown", (e) => {
@@ -2258,6 +2755,80 @@ function closeSettingsModal(): void {
 settingsBtn.addEventListener("click", () => void openSettingsModal());
 modalClose.addEventListener("click", closeSettingsModal);
 modalCancel.addEventListener("click", closeSettingsModal);
+settingsModal.addEventListener("click", (e) => {
+  if (e.target === settingsModal) closeSettingsModal();
+});
+
+/* ================= Sound Enhancement & Lite UI Controls ================= */
+
+soundPresetsEl.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.preset as Exclude<SoundPreset, "custom"> | undefined;
+    if (!key || !(key in SOUND_PRESETS)) return;
+    const preset = SOUND_PRESETS[key];
+    audioFx = {
+      preset: key,
+      antiClip: preset.antiClip,
+      bass: preset.bass,
+      mid: preset.mid,
+      treble: preset.treble,
+    };
+    applyAudioFx(true, true);
+  });
+});
+
+toggleAntiClipBtn.addEventListener("click", () => {
+  audioFx.antiClip = !audioFx.antiClip;
+  if (
+    !audioFx.antiClip &&
+    audioFx.bass === 0 &&
+    audioFx.mid === 0 &&
+    audioFx.treble === 0
+  ) {
+    audioFx.preset = "off";
+  } else if (audioFx.preset === "off") {
+    audioFx.preset = "custom";
+  }
+  applyAudioFx(true, true);
+});
+
+function handleEqSliderInput(): void {
+  audioFx.bass = clampEqDb(eqBassSlider.value);
+  audioFx.mid = clampEqDb(eqMidSlider.value);
+  audioFx.treble = clampEqDb(eqTrebleSlider.value);
+  if (
+    !audioFx.antiClip &&
+    audioFx.bass === 0 &&
+    audioFx.mid === 0 &&
+    audioFx.treble === 0
+  ) {
+    audioFx.preset = "off";
+  } else {
+    audioFx.preset = "custom";
+  }
+  applyAudioFx(true, true);
+}
+
+eqBassSlider.addEventListener("input", handleEqSliderInput);
+eqMidSlider.addEventListener("input", handleEqSliderInput);
+eqTrebleSlider.addEventListener("input", handleEqSliderInput);
+
+soundResetBtn.addEventListener("click", () => {
+  audioFx = { preset: "off", antiClip: false, bass: 0, mid: 0, treble: 0 };
+  applyAudioFx(true, false);
+  showToast("Sound reset to Original");
+});
+
+toggleLiteUiBtn.addEventListener("click", () => {
+  applyLiteUi(!liteUiEnabled, true);
+  showToast(liteUiEnabled ? "Lite UI Mode enabled" : "Lite UI Mode disabled");
+});
+
+advToggleBtn.addEventListener("click", () => {
+  const isNowHidden = advContent.classList.toggle("hidden");
+  advToggleBtn.setAttribute("aria-expanded", String(!isNowHidden));
+  advChevron.textContent = isNowHidden ? "▾" : "▴";
+});
 
 clearCacheBtn.addEventListener("click", async () => {
   if (!isTauriEnv()) return;
@@ -2314,18 +2885,62 @@ if (isTauriEnv()) {
   void refreshLiked();
   void refreshPlaylists();
   void runUpdateCheck(false);
-  if (!ANDROID_MODE) {
+  if (ANDROID_MODE) {
+    // Android Hardware/Gesture Back Button:
+    // Close popups/menus -> Back from detail view -> Go to Home -> Exit when already on Home
+    void onBackButtonPress(() => {
+      if (!suggestionsListEl.classList.contains("hidden")) {
+        hideSuggestions();
+        searchInput.blur();
+        return;
+      }
+      if (!trackMenu.classList.contains("hidden")) {
+        closeTrackMenu();
+        return;
+      }
+      if (!morePopover.classList.contains("hidden")) {
+        morePopover.classList.add("hidden");
+        return;
+      }
+      if (!playlistModal.classList.contains("hidden")) {
+        closePlaylistModal();
+        return;
+      }
+      if (!settingsModal.classList.contains("hidden")) {
+        closeSettingsModal();
+        return;
+      }
+      if (!updateModal.classList.contains("hidden")) {
+        if (!updateModalLater.disabled) updateModalLater.click();
+        return;
+      }
+      if (activeView === "artist" || activeView === "album" || activeView === "playlist") {
+        navigateBack();
+        return;
+      }
+      if (activeView !== "home") {
+        goHome();
+        return;
+      }
+      void exitApp(0);
+    }).catch(() => {});
+  } else {
     // Desktop: check every 5 minutes + when returning from tray (throttled to >= 2 min)
     window.setInterval(() => void runUpdateCheck(false), 5 * 60 * 1000);
     window.addEventListener("focus", () => void runUpdateCheck(false));
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) void runUpdateCheck(false);
-    });
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      if (!audioEl.paused) resumeAudioCtxIfNeeded();
+      if (!ANDROID_MODE) void runUpdateCheck(false);
+    }
+  });
 } else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
 
+applyLiteUi(liteUiEnabled, false);
+applyAudioFx(false, false);
 applySliderVolume(sliderVolume, false);
 restoreLastTrack();
 updateRepeatUi();

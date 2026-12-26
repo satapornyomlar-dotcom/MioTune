@@ -55,7 +55,7 @@ async fn handle_connection(socket: TcpStream, cache: Arc<RollingCache>) -> std::
     let mut socket = reader.into_inner();
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\nConnection: close\r\n\r\n";
         socket.write_all(resp.as_bytes()).await?;
         let _ = socket.shutdown().await;
         return Ok(());
