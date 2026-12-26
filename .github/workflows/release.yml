@@ -78,6 +78,9 @@ jobs:
   publish-android:
     name: Android Universal APK (64-bit & 32-bit)
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check_ver.outputs.tag }}
+      skip: ${{ steps.check_ver.outputs.skip }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -200,12 +203,30 @@ jobs:
           rm -f /tmp/miotune-release.jks /tmp/miotune-aligned.apk
           ls -lh "$OUT_APK"
 
-      - name: Upload Signed Android APK to GitHub Release
+      - name: Stage Signed Android APK Artifact
         if: steps.check_ver.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-universal-apk
+          path: MioTune-v*-android-universal.apk
+          retention-days: 1
+
+  attach-android-release:
+    name: Attach Android APK to GitHub Release
+    runs-on: ubuntu-latest
+    needs: [publish-tauri, publish-android]
+    if: always() && needs.publish-android.result == 'success' && needs.publish-android.outputs.skip != 'true'
+    steps:
+      - name: Download Signed Android APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-universal-apk
+
+      - name: Upload Signed Android APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.check_ver.outputs.tag }}
-          name: "MioTune ${{ steps.check_ver.outputs.tag }}"
+          tag_name: ${{ needs.publish-android.outputs.tag }}
+          name: "MioTune ${{ needs.publish-android.outputs.tag }}"
           files: MioTune-v*-android-universal.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
