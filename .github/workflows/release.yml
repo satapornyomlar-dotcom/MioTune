@@ -2,12 +2,18 @@ name: Release Build (Windows)
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "src-tauri/tauri.conf.json"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
 
 jobs:
   publish-tauri:
@@ -16,24 +22,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check if version tag already exists
+        id: check_ver
+        shell: pwsh
+        run: |
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $conf.version
+          $tag = "v$ver"
+          $exists = git ls-remote --tags origin "refs/tags/$tag"
+          if ($exists -and "${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "branch") {
+            Write-Host "Tag $tag already exists on origin; skipping duplicate auto-release."
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "Proceeding with release build for $tag."
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - name: Setup Node.js
+        if: steps.check_ver.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
       - name: Install frontend dependencies
+        if: steps.check_ver.outputs.skip != 'true'
         run: npm ci
 
       - name: Setup Rust stable
+        if: steps.check_ver.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
+        if: steps.check_ver.outputs.skip != 'true'
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
 
       - name: Build & Release Windows Installer
+        if: steps.check_ver.outputs.skip != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

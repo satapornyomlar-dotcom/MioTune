@@ -265,6 +265,8 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateActionBtn.textContent = "Update & Restart";
       updateBanner.classList.remove("hidden");
       updateStatusText.textContent = `Update v${update.version} ready to install`;
+      checkUpdateBtn.textContent = "Update & Restart";
+      checkUpdateBtn.classList.add("active");
       return;
     }
   } catch {
@@ -277,10 +279,13 @@ async function runUpdateCheck(manual = false): Promise<void> {
       pendingReleaseUpdate = info;
       pendingDesktopUpdate = null;
       const isAndroid = /android/i.test(navigator.userAgent);
+      const label = isAndroid && info.apkUrl ? "Download APK" : "Download Update";
       updateBannerText.textContent = `MioTune v${info.latestVersion} is available!`;
-      updateActionBtn.textContent = isAndroid && info.apkUrl ? "Download APK" : "Download Update";
+      updateActionBtn.textContent = label;
       updateBanner.classList.remove("hidden");
       updateStatusText.textContent = `New version v${info.latestVersion} available`;
+      checkUpdateBtn.textContent = label;
+      checkUpdateBtn.classList.add("active");
     } else if (manual) {
       updateStatusText.textContent = `You're up to date (v${info.currentVersion})`;
     }
@@ -291,20 +296,21 @@ async function runUpdateCheck(manual = false): Promise<void> {
   }
 }
 
-updateDismissBtn.addEventListener("click", () => {
-  updateBanner.classList.add("hidden");
-});
-
-updateActionBtn.addEventListener("click", async () => {
+async function performPendingUpdate(): Promise<void> {
   if (pendingDesktopUpdate) {
     updateActionBtn.disabled = true;
+    checkUpdateBtn.disabled = true;
     updateActionBtn.textContent = "Updating...";
+    checkUpdateBtn.textContent = "Updating...";
+    updateStatusText.textContent = "Downloading and installing update...";
     try {
       await pendingDesktopUpdate.downloadAndInstall();
       await relaunch();
     } catch (err) {
       updateActionBtn.disabled = false;
+      checkUpdateBtn.disabled = false;
       updateActionBtn.textContent = "Retry Update";
+      checkUpdateBtn.textContent = "Retry Update";
       showStatus(`Auto-update failed: ${String(err)}`, true);
     }
     return;
@@ -319,10 +325,22 @@ updateActionBtn.addEventListener("click", async () => {
       window.open(targetUrl, "_blank");
     }
   }
+}
+
+updateDismissBtn.addEventListener("click", () => {
+  updateBanner.classList.add("hidden");
+});
+
+updateActionBtn.addEventListener("click", () => {
+  void performPendingUpdate();
 });
 
 checkUpdateBtn.addEventListener("click", () => {
-  void runUpdateCheck(true);
+  if (pendingDesktopUpdate || pendingReleaseUpdate) {
+    void performPendingUpdate();
+  } else {
+    void runUpdateCheck(true);
+  }
 });
 
 function setPlayIcon(isPlaying: boolean): void {

@@ -461,6 +461,13 @@ pub fn run() {
                 search_cache: RwLock::new(HashMap::new()),
             });
 
+            // Pre-warm InnerTube visitorData on startup so first song click is instant
+            let warm_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = warm_handle.state::<AppState>();
+                state.provider.innertube.warm_up().await;
+            });
+
             #[cfg(desktop)]
             {
                 let _ = setup_desktop_features(app);

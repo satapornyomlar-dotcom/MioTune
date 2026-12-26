@@ -131,9 +131,27 @@ impl InnerTubeClient {
             return Err(CoreError::Network(format!("InnerTube HTTP {status}")));
         }
 
-        resp.json::<Value>()
+        let parsed: Value = resp
+            .json()
             .await
-            .map_err(|e| CoreError::Network(format!("InnerTube JSON error: {e}")))
+            .map_err(|e| CoreError::Network(format!("InnerTube JSON error: {e}")))?;
+
+        // Automatically capture fresh visitorData from any InnerTube response
+        if let Some(vd) = parsed
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+        {
+            if !vd.is_empty() && self.visitor_data.read().await.is_none() {
+                *self.visitor_data.write().await = Some(vd.to_string());
+            }
+        }
+
+        Ok(parsed)
+    }
+
+    /// Pre-warms visitorData in the background on app startup.
+    pub async fn warm_up(&self) {
+        let _ = self.get_visitor_data().await;
     }
 
     /// Real-time YouTube Music search autocomplete suggestions (1-2+ chars).
@@ -348,7 +366,11 @@ fn extract_visitor_data(raw: &str) -> Option<String> {
         let after = &rest[pos + 1..];
         if let Some(end) = after.find('"') {
             let candidate = &after[..end];
-            if candidate.len() >= 16 && candidate.len() <= 80 {
+            if candidate.len() >= 16
+                && candidate.len() <= 1024
+                && !candidate.contains(' ')
+                && !candidate.contains('\n')
+            {
                 return Some(candidate.to_string());
             }
         }

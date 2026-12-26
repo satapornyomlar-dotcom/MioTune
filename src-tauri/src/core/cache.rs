@@ -305,7 +305,21 @@ impl RollingCache {
             drop(file);
 
             if ok && offset > 0 {
-                if fs::rename(&bg_part, &bg_final).is_ok() {
+                let mut renamed = false;
+                for _ in 0..8 {
+                    if fs::rename(&bg_part, &bg_final).is_ok() {
+                        renamed = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !renamed {
+                    if fs::copy(&bg_part, &bg_final).is_ok() {
+                        let _ = fs::remove_file(&bg_part);
+                        renamed = true;
+                    }
+                }
+                if renamed {
                     let _ = cache_ref.evict_if_needed(&bg_key);
                 }
                 active.finished.store(true, Ordering::Release);
@@ -363,50 +377,57 @@ impl RollingCache {
         }
 
         let (start, end, is_partial) = compute_range(range_header, total)?;
-        let written = active.written_bytes.load(Ordering::Acquire);
 
-        // If requested start is already written to .part, serve immediately from disk!
-        if written > start {
-            let avail_end = end.min(written - 1);
-            if let Some(slice) = read_exact_window(&self.part_path(&safe_key), start, avail_end, total, &active.mime_type, true) {
-                return Some(slice);
-            }
-            // Fallback in case .part was just renamed to .audio
-            if let Some(slice) = read_exact_window(&self.audio_path(&safe_key), start, end, total, &active.mime_type, is_partial) {
-                return Some(slice);
-            }
-        }
+        // Wait cleanly for the sequential 1MB chunk downloader (finishes in ~1.2s total)
+        // instead of issuing non-sequential upstream Range jumps that YouTube 403s.
+        loop {
+            let notified = active.notify.notified();
+            let written = active.written_bytes.load(Ordering::Acquire);
 
-        // If user sought ahead of current download progress, fetch that exact slice
-        // directly from upstream so seeking is instantaneous!
-        let mut req = self
-            .http
-            .get(&active.stream_url)
-            .header("Range", format!("bytes={start}-{end}"));
-        if let Some(ua) = active.user_agent.as_deref() {
-            req = req.header("User-Agent", ua);
-        }
-
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if !bytes.is_empty() {
-                        let actual_end = start + bytes.len() as u64 - 1;
-                        return Some(RangeSlice {
-                            data: bytes.to_vec(),
-                            start,
-                            end: actual_end,
-                            total,
-                            mime_type: active.mime_type.clone(),
-                            is_partial: true,
-                        });
-                    }
+            if written > start {
+                let avail_end = end.min(written - 1);
+                if let Some(slice) = read_exact_window(
+                    &self.part_path(&safe_key),
+                    start,
+                    avail_end,
+                    total,
+                    &active.mime_type,
+                    true,
+                ) {
+                    return Some(slice);
+                }
+                if let Some(slice) = read_exact_window(
+                    &self.audio_path(&safe_key),
+                    start,
+                    end,
+                    total,
+                    &active.mime_type,
+                    is_partial,
+                ) {
+                    return Some(slice);
                 }
             }
-        }
 
-        // Last check: maybe finished while fetching
-        self.read_from_file(&self.audio_path(&safe_key), &safe_key, range_header, Some(&active.mime_type))
+            if active.finished.load(Ordering::Acquire) {
+                return self.read_from_file(
+                    &self.audio_path(&safe_key),
+                    &safe_key,
+                    range_header,
+                    Some(&active.mime_type),
+                );
+            }
+
+            if active.failed.load(Ordering::Acquire) {
+                return None;
+            }
+
+            if tokio::time::timeout(Duration::from_secs(15), notified)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
     }
 
     fn read_from_file(
