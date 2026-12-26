@@ -64,11 +64,11 @@ struct TogglePlaylistTrackResult {
 }
 
 fn protocol_url_for_key(key: &str) -> String {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
     {
         format!("http://miotune.localhost/track/{key}")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         format!("miotune://localhost/track/{key}")
     }
@@ -526,6 +526,7 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("miotune", |ctx, request, responder| {
             let app_handle = ctx.app_handle().clone();
             let key = request

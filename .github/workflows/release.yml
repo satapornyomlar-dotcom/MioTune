@@ -1,4 +1,4 @@
-name: Release Build (Windows)
+name: Release Build (Windows & Android)
 
 on:
   push:
@@ -13,11 +13,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-windows
+  group: release-build
   cancel-in-progress: false
 
 jobs:
   publish-tauri:
+    name: Windows Installer (.exe/.msi)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -70,6 +71,141 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "MioTune v__VERSION__"
-          releaseBody: "Audio-only lightweight music player. Auto-updater enabled for Windows; download the installer or Android APK below."
+          releaseBody: "Audio-only lightweight music player for Windows & Android (phones + car head units). Auto-updater enabled for Windows; download the Universal Android APK below."
           releaseDraft: false
           prerelease: false
+
+  publish-android:
+    name: Android Universal APK (64-bit & 32-bit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if version tag already exists
+        id: check_ver
+        shell: bash
+        run: |
+          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          TAG="v${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          EXISTS=$(git ls-remote --tags origin "refs/tags/${TAG}")
+          if [ -n "$EXISTS" ] && [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "branch" ]; then
+            echo "Tag ${TAG} already exists on origin; skipping duplicate Android build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Proceeding with Android APK build for ${TAG}."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check_ver.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        if: steps.check_ver.outputs.skip != 'true'
+        run: npm ci
+
+      - name: Setup Java 17
+        if: steps.check_ver.outputs.skip != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK env
+        if: steps.check_ver.outputs.skip != 'true'
+        shell: bash
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}" >> "$GITHUB_ENV"
+          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Setup Rust with Android targets (64-bit & 32-bit)
+        if: steps.check_ver.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Rust cache (Android)
+        if: steps.check_ver.outputs.skip != 'true'
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: android-v1
+
+      - name: Initialize Tauri Android project & patch Manifest
+        if: steps.check_ver.outputs.skip != 'true'
+        shell: bash
+        run: |
+          npx tauri android init --ci
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          if 'usesCleartextTraffic' not in text:
+              text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          # Ensure free portrait + landscape rotation on phones and car head units
+          text = re.sub(r'android:screenOrientation="[^"]*"', 'android:screenOrientation="unspecified"', text)
+          manifest.write_text(text, encoding="utf-8")
+          print("Patched AndroidManifest.xml cleanly.")
+          PY
+
+      - name: Build Universal Android APK (arm64-v8a + armeabi-v7a)
+        if: steps.check_ver.outputs.skip != 'true'
+        run: npx tauri android build --apk --ci --target aarch64 armv7
+
+      - name: Align & Sign Universal APK
+        if: steps.check_ver.outputs.skip != 'true'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VER="${{ steps.check_ver.outputs.version }}"
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*universal*release*.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "ERROR: Universal release APK not found!"
+            find src-tauri/gen/android/app/build/outputs/apk -type f
+            exit 1
+          fi
+          echo "Found APK: $UNSIGNED_APK"
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ERROR: Missing GitHub Secret ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+
+          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/miotune-release.jks
+
+          "${BUILD_TOOLS}/zipalign" -v -p 4 "$UNSIGNED_APK" /tmp/miotune-aligned.apk
+          OUT_APK="MioTune-v${VER}-android-universal.apk"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks /tmp/miotune-release.jks \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$OUT_APK" \
+            /tmp/miotune-aligned.apk
+
+          "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_APK"
+          rm -f /tmp/miotune-release.jks /tmp/miotune-aligned.apk
+          ls -lh "$OUT_APK"
+
+      - name: Upload Signed Android APK to GitHub Release
+        if: steps.check_ver.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check_ver.outputs.tag }}
+          name: "MioTune ${{ steps.check_ver.outputs.tag }}"
+          files: MioTune-v*-android-universal.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { check as checkDesktopUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 type BitrateQuality = "low" | "normal";
 type ActiveView =
@@ -161,6 +162,15 @@ const LAST_TRACK_STORAGE_KEY = "miotune_last_track";
 const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+const isAndroidDevice = (): boolean =>
+  /android/i.test(navigator.userAgent) ||
+  new URLSearchParams(window.location.search).get("android") === "1";
+
+const ANDROID_MODE = isAndroidDevice();
+if (ANDROID_MODE) {
+  document.body.classList.add("is-android");
+}
+
 const brandBtn = document.getElementById("brand-btn") as HTMLButtonElement;
 const contentEl = document.querySelector(".content") as HTMLElement;
 const searchForm = document.getElementById("search-form") as HTMLFormElement;
@@ -292,6 +302,7 @@ let toastTimer: number | null = null;
 let pendingDesktopUpdate: Update | null = null;
 let pendingReleaseUpdate: ReleaseUpdateInfo | null = null;
 let dismissedUpdateVersion: string | null = null;
+let lastAutoUpdateCheckMs = 0;
 let suggestions: string[] = [];
 let activeSuggestionIdx = -1;
 let suggestTimer: number | null = null;
@@ -319,6 +330,13 @@ let sliderVolume = loadSavedSliderVolume();
 let lastNonZeroSlider = sliderVolume > 0 ? sliderVolume : 0.45;
 
 function applySliderVolume(val: number, save = true): void {
+  if (ANDROID_MODE) {
+    // On Android phones & car head units, keep internal WebView gain at 100%
+    // so device hardware buttons & steering wheel controls manage full range.
+    audioEl.muted = false;
+    audioEl.volume = 1.0;
+    return;
+  }
   const clamped = Math.min(1, Math.max(0, val));
   sliderVolume = clamped;
   if (clamped > 0) lastNonZeroSlider = clamped;
@@ -495,27 +513,35 @@ async function runUpdateCheck(manual = false): Promise<void> {
     if (manual) updateStatusText.textContent = "Available inside installed app only";
     return;
   }
+  const now = Date.now();
+  if (!manual && now - lastAutoUpdateCheckMs < 110_000) {
+    return;
+  }
+  lastAutoUpdateCheckMs = now;
+
   if (manual) {
     dismissedUpdateVersion = null;
     updateStatusText.textContent = "Checking for updates...";
   }
 
-  try {
-    const update = await checkDesktopUpdate();
-    if (update) {
-      pendingDesktopUpdate = update;
-      pendingReleaseUpdate = null;
-      updateBannerText.textContent = `MioTune v${update.version} is available!`;
-      updateActionBtn.textContent = "Update & Restart";
-      updateBanner.classList.remove("hidden");
-      updateStatusText.textContent = `Update v${update.version} ready to install`;
-      checkUpdateBtn.textContent = "Update & Restart";
-      checkUpdateBtn.classList.add("active");
-      showUpdatePopup(update.version, "Update & Restart", update.body);
-      return;
+  if (!ANDROID_MODE) {
+    try {
+      const update = await checkDesktopUpdate();
+      if (update) {
+        pendingDesktopUpdate = update;
+        pendingReleaseUpdate = null;
+        updateBannerText.textContent = `MioTune v${update.version} is available!`;
+        updateActionBtn.textContent = "Update & Restart";
+        updateBanner.classList.remove("hidden");
+        updateStatusText.textContent = `Update v${update.version} ready to install`;
+        checkUpdateBtn.textContent = "Update & Restart";
+        checkUpdateBtn.classList.add("active");
+        showUpdatePopup(update.version, "Update & Restart", update.body);
+        return;
+      }
+    } catch {
+      // Fallback
     }
-  } catch {
-    // Fallback
   }
 
   try {
@@ -523,8 +549,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
     if (info.hasUpdate) {
       pendingReleaseUpdate = info;
       pendingDesktopUpdate = null;
-      const isAndroid = /android/i.test(navigator.userAgent);
-      const label = isAndroid && info.apkUrl ? "Download APK" : "Download Update";
+      const label = ANDROID_MODE && info.apkUrl ? "Download APK" : "Download Update";
       updateBannerText.textContent = `MioTune v${info.latestVersion} is available!`;
       updateActionBtn.textContent = label;
       updateBanner.classList.remove("hidden");
@@ -599,11 +624,16 @@ async function performPendingUpdate(): Promise<void> {
 
   if (pendingReleaseUpdate) {
     updateModal.classList.add("hidden");
-    const isAndroid = /android/i.test(navigator.userAgent);
     const targetUrl =
-      (isAndroid ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
+      (ANDROID_MODE ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
       pendingReleaseUpdate.releaseUrl;
-    if (targetUrl) window.open(targetUrl, "_blank");
+    if (targetUrl) {
+      try {
+        await openUrl(targetUrl);
+      } catch {
+        window.open(targetUrl, "_blank");
+      }
+    }
   }
 }
 
@@ -2261,7 +2291,14 @@ if (isTauriEnv()) {
   void refreshLiked();
   void refreshPlaylists();
   void runUpdateCheck(false);
-  window.setInterval(() => void runUpdateCheck(false), 30 * 60 * 1000);
+  if (!ANDROID_MODE) {
+    // Desktop: check every 5 minutes + when returning from tray (throttled to >= 2 min)
+    window.setInterval(() => void runUpdateCheck(false), 5 * 60 * 1000);
+    window.addEventListener("focus", () => void runUpdateCheck(false));
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void runUpdateCheck(false);
+    });
+  }
 } else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }
