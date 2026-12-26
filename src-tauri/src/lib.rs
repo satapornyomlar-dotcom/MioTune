@@ -3,17 +3,21 @@ pub mod core;
 use crate::core::cache::{CacheStats, RollingCache, DEFAULT_CACHE_LIMIT_BYTES};
 use crate::core::storage::{LocalStore, SavedPlaylist};
 use crate::core::updater::{check_github_release, ReleaseUpdateInfo};
-use crate::core::{
-    BitrateQuality, CompositeProvider, MusicProvider, StreamSelection, Track,
-};
+use crate::core::{BitrateQuality, CompositeProvider, MusicProvider, StreamSelection, Track};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
+use tokio::sync::RwLock;
+
+const SEARCH_CACHE_TTL_SECS: u64 = 300;
 
 struct AppState {
     provider: CompositeProvider,
-    cache: RollingCache,
+    cache: Arc<RollingCache>,
     store: LocalStore,
+    search_cache: RwLock<HashMap<String, (Instant, Vec<Track>)>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +38,13 @@ struct HomeFeed {
     recommended: Vec<Track>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleLikeResult {
+    liked: bool,
+    tracks: Vec<Track>,
+}
+
 fn protocol_url_for_key(key: &str) -> String {
     #[cfg(target_os = "windows")]
     {
@@ -47,11 +58,44 @@ fn protocol_url_for_key(key: &str) -> String {
 
 #[tauri::command]
 async fn search_songs(query: String, state: State<'_, AppState>) -> Result<Vec<Track>, String> {
-    state
+    let norm = query.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Serve recent identical searches in 0ms from memory cache
+    {
+        let guard = state.search_cache.read().await;
+        if let Some((ts, cached)) = guard.get(&norm) {
+            if ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let results = state
         .provider
         .search(&query)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+
+    {
+        let mut guard = state.search_cache.write().await;
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(norm, (Instant::now(), results.clone()));
+    }
+
+    Ok(results)
+}
+
+#[tauri::command]
+async fn get_search_suggestions(
+    input: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    Ok(state.provider.innertube.suggest(&input).await)
 }
 
 #[tauri::command]
@@ -68,36 +112,26 @@ async fn get_audio_stream(
 
     let _ = state.store.record_play(selection.track.clone());
 
-    match state
+    let res = state
         .cache
-        .ensure_cached(
+        .start_progressive(
             &selection.track.id,
             quality,
             &selection.stream.url,
             &selection.stream.mime_type,
             selection.stream.user_agent.as_deref(),
+            selection.stream.content_length,
         )
         .await
-    {
-        Ok(res) => Ok(PlaybackPayload {
-            playback_url: protocol_url_for_key(&res.key),
-            cached: true,
-            cache_bytes: res.size_bytes,
-            total_cache_bytes: res.total_cache_bytes,
-            selection,
-        }),
-        Err(_) => {
-            let fallback_url = selection.stream.url.clone();
-            let stats = state.cache.stats();
-            Ok(PlaybackPayload {
-                playback_url: fallback_url,
-                cached: false,
-                cache_bytes: 0,
-                total_cache_bytes: stats.total_bytes,
-                selection,
-            })
-        }
-    }
+        .map_err(|err| err.to_string())?;
+
+    Ok(PlaybackPayload {
+        playback_url: protocol_url_for_key(&res.key),
+        cached: res.was_cached,
+        cache_bytes: res.size_bytes,
+        total_cache_bytes: res.total_cache_bytes,
+        selection,
+    })
 }
 
 #[tauri::command]
@@ -119,12 +153,13 @@ async fn prefetch_track(
     };
     let ok = state
         .cache
-        .ensure_cached(
+        .start_progressive(
             &selection.track.id,
             quality,
             &selection.stream.url,
             &selection.stream.mime_type,
             selection.stream.user_agent.as_deref(),
+            selection.stream.content_length,
         )
         .await
         .is_ok();
@@ -162,6 +197,23 @@ async fn get_home_feed(state: State<'_, AppState>) -> Result<HomeFeed, String> {
         top,
         recommended,
     })
+}
+
+#[tauri::command]
+async fn list_liked_tracks(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    Ok(state.store.list_liked())
+}
+
+#[tauri::command]
+async fn toggle_like_track(
+    track: Track,
+    state: State<'_, AppState>,
+) -> Result<ToggleLikeResult, String> {
+    let (liked, tracks) = state
+        .store
+        .toggle_like(track)
+        .map_err(|err| err.to_string())?;
+    Ok(ToggleLikeResult { liked, tracks })
 }
 
 #[tauri::command]
@@ -298,11 +350,9 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
     }
     tray_builder.build(app)?;
 
-    // Register desktop auto-updater & process relaunch plugins
     app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
     app.handle().plugin(tauri_plugin_process::init())?;
 
-    // Global Hotkeys (Media keys + Ctrl+Alt shortcuts for gaming without Alt+Tab)
     app.handle().plugin(
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, shortcut, event| {
@@ -335,7 +385,6 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
     ];
 
     for sc in shortcuts {
-        // Ignore individual registration failure if another app already owns a key
         let _ = app.global_shortcut().register(sc);
     }
 
@@ -345,43 +394,54 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
-        .register_uri_scheme_protocol("miotune", |ctx, request| {
-            let path = request.uri().path();
-            let key = path.strip_prefix("/track/").unwrap_or("");
+        .register_asynchronous_uri_scheme_protocol("miotune", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let key = request
+                .uri()
+                .path()
+                .strip_prefix("/track/")
+                .unwrap_or("")
+                .to_string();
             let range_header = request
                 .headers()
                 .get(tauri::http::header::RANGE)
-                .and_then(|v| v.to_str().ok());
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
 
-            let state = ctx.app_handle().state::<AppState>();
-            if let Some(slice) = state.cache.read_range(key, range_header) {
-                let status = if slice.is_partial { 206 } else { 200 };
-                let mut resp = tauri::http::Response::builder()
-                    .status(status)
-                    .header("Content-Type", slice.mime_type)
-                    .header("Accept-Ranges", "bytes")
-                    .header("Content-Length", slice.data.len().to_string())
-                    .header("Access-Control-Allow-Origin", "*");
+            tauri::async_runtime::spawn(async move {
+                let state = app_handle.state::<AppState>();
+                let response =
+                    if let Some(slice) = state.cache.read_range_async(&key, range_header.as_deref()).await {
+                        let status = if slice.is_partial { 206 } else { 200 };
+                        let mut resp = tauri::http::Response::builder()
+                            .status(status)
+                            .header("Content-Type", slice.mime_type)
+                            .header("Accept-Ranges", "bytes")
+                            .header("Content-Length", slice.data.len().to_string())
+                            .header("Access-Control-Allow-Origin", "*");
 
-                if slice.is_partial {
-                    resp = resp.header(
-                        "Content-Range",
-                        format!("bytes {}-{}/{}", slice.start, slice.end, slice.total),
-                    );
-                }
+                        if slice.is_partial {
+                            resp = resp.header(
+                                "Content-Range",
+                                format!("bytes {}-{}/{}", slice.start, slice.end, slice.total),
+                            );
+                        }
 
-                resp.body(slice.data).unwrap_or_else(|_| {
-                    tauri::http::Response::builder()
-                        .status(500)
-                        .body(Vec::new())
-                        .unwrap()
-                })
-            } else {
-                tauri::http::Response::builder()
-                    .status(404)
-                    .body(b"Track not cached".to_vec())
-                    .unwrap()
-            }
+                        resp.body(slice.data).unwrap_or_else(|_| {
+                            tauri::http::Response::builder()
+                                .status(500)
+                                .body(Vec::new())
+                                .unwrap()
+                        })
+                    } else {
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .body(b"Track not available".to_vec())
+                            .unwrap()
+                    };
+
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             let cache_dir = app
@@ -396,8 +456,9 @@ pub fn run() {
 
             app.manage(AppState {
                 provider: CompositeProvider::default(),
-                cache: RollingCache::new(cache_dir, DEFAULT_CACHE_LIMIT_BYTES),
+                cache: Arc::new(RollingCache::new(cache_dir, DEFAULT_CACHE_LIMIT_BYTES)),
                 store: LocalStore::new(data_dir),
+                search_cache: RwLock::new(HashMap::new()),
             });
 
             #[cfg(desktop)]
@@ -420,10 +481,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             search_songs,
+            get_search_suggestions,
             get_audio_stream,
             get_related_tracks,
             prefetch_track,
             get_home_feed,
+            list_liked_tracks,
+            toggle_like_track,
             import_playlist,
             list_playlists,
             delete_playlist,

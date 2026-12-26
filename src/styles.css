@@ -89,11 +89,16 @@ body {
   border-color: transparent transparent transparent #ffffff;
 }
 
+.search-wrap {
+  position: relative;
+  flex: 1;
+  max-width: 520px;
+}
+
 .search-form {
   display: flex;
   align-items: center;
-  flex: 1;
-  max-width: 520px;
+  width: 100%;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
@@ -118,6 +123,44 @@ body {
 
 .search-input::placeholder {
   color: var(--text-secondary);
+}
+
+.suggestions-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  background-color: #1c1c1c;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  padding: 6px 0;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.72);
+  z-index: 35;
+  overflow: hidden;
+}
+
+.suggestion-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  text-align: left;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+
+.suggestion-item:hover,
+.suggestion-item.active {
+  background-color: var(--bg-hover);
+}
+
+.suggestion-icon {
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .topbar-actions {
@@ -232,7 +275,7 @@ body {
 }
 
 .sub-heading {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -265,6 +308,13 @@ body {
   background-color: var(--bg-elevated);
   color: var(--text-primary);
   border-color: rgba(255, 255, 255, 0.22);
+}
+
+.liked-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 /* Playlist Import Bar */
@@ -411,14 +461,14 @@ body {
   font-size: 13px;
 }
 
-/* Bottom Player Bar (YouTube Music style) */
+/* Bottom Player Bar (Ref Layout: Left Track | Center Media Controls | Right Time, Like, Volume, More) */
 .player-bar {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
   height: var(--player-height);
-  background-color: #181818;
+  background-color: #1c1c1c;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -434,9 +484,28 @@ body {
 }
 
 .seek-bar {
+  -webkit-appearance: none;
+  appearance: none;
   width: 100%;
-  height: 4px;
-  accent-color: var(--accent);
+  height: 3px;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--seek-pct, 0%),
+    rgba(255, 255, 255, 0.22) var(--seek-pct, 0%),
+    rgba(255, 255, 255, 0.22) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.seek-bar::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background-color: var(--accent);
   cursor: pointer;
 }
 
@@ -446,65 +515,21 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 14px;
+  padding: 0 16px;
   min-width: 0;
-}
-
-.player-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.ctrl-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.ctrl-btn:hover {
-  background-color: var(--bg-hover);
-}
-
-.ctrl-play {
-  background-color: var(--text-primary);
-  color: #030303;
-  width: 42px;
-  height: 42px;
-}
-
-.ctrl-play:hover {
-  background-color: #e5e5e5;
-}
-
-.time-display {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-left: 4px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .now-playing {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 1;
+  gap: 12px;
+  flex: 1 1 0;
   min-width: 0;
-  justify-content: center;
 }
 
 .np-thumb {
-  width: 44px;
-  height: 44px;
+  width: 46px;
+  height: 46px;
   border-radius: 6px;
   object-fit: cover;
   background-color: var(--bg-elevated);
@@ -513,7 +538,7 @@ body {
 
 .np-meta {
   min-width: 0;
-  max-width: 340px;
+  max-width: 280px;
 }
 
 .np-title {
@@ -527,45 +552,162 @@ body {
 .np-artist {
   font-size: 12px;
   color: var(--text-secondary);
+  margin-top: 2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.player-right {
+.player-controls {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+  gap: 6px;
   flex-shrink: 0;
 }
 
-.stream-badge {
-  font-size: 11px;
-  font-weight: 600;
+.ctrl-btn {
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  padding: 3px 8px;
-  border-radius: 999px;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ctrl-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ctrl-btn.active {
+  color: var(--accent);
+}
+
+.ctrl-sm {
+  width: 34px;
+  height: 34px;
+  background-color: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.ctrl-sm:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.ctrl-play {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
+  width: 44px;
+  height: 44px;
+}
+
+.ctrl-play:hover {
+  background-color: rgba(255, 255, 255, 0.24);
+}
+
+.player-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.time-display {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.stream-badge.cached {
-  color: #7ee787;
-  border-color: rgba(126, 231, 135, 0.35);
+.like-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.like-pill:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.like-pill.liked {
+  background-color: rgba(255, 0, 51, 0.22);
+  color: #ff4d6d;
 }
 
 .volume-wrap {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .volume-bar {
-  width: 84px;
+  width: 72px;
   accent-color: var(--text-primary);
   cursor: pointer;
+}
+
+.more-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.more-popover {
+  position: absolute;
+  right: 0;
+  bottom: 44px;
+  width: 210px;
+  background-color: #212121;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.75);
+  z-index: 35;
+}
+
+.popover-info {
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+}
+
+.popover-info.cached {
+  color: #7ee787;
+}
+
+.popover-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.popover-item:hover {
+  background-color: var(--bg-hover);
 }
 
 /* Modal */
@@ -655,26 +797,31 @@ body {
 }
 
 /* Mobile & Car Head Unit Touch Layout */
-@media (max-width: 720px) {
+@media (max-width: 820px) {
   .topbar {
     flex-wrap: wrap;
     padding: 10px 12px;
   }
 
-  .search-form {
+  .search-wrap {
     order: 3;
     flex-basis: 100%;
     max-width: none;
   }
 
   .time-display,
-  .stream-badge,
-  .volume-wrap {
+  .volume-bar,
+  #like-label {
     display: none;
   }
 
-  .now-playing {
-    justify-content: flex-start;
+  .like-pill {
+    padding: 0 10px;
+  }
+
+  .player-inner {
+    padding: 0 10px;
+    gap: 6px;
   }
 
   .track-row {
@@ -682,7 +829,7 @@ body {
   }
 
   .ctrl-btn {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 }

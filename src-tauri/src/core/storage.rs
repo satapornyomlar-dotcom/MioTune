@@ -47,6 +47,10 @@ impl LocalStore {
         self.dir.join("playlists.json")
     }
 
+    fn liked_path(&self) -> PathBuf {
+        self.dir.join("liked.json")
+    }
+
     pub fn record_play(&self, track: Track) -> Result<(), CoreError> {
         let _guard = self.lock.lock().map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut entries = self.read_history_unlocked();
@@ -128,6 +132,34 @@ impl LocalStore {
         list.retain(|p| p.id != playlist_id);
         self.write_json_unlocked(&self.playlists_path(), &list)?;
         Ok(list)
+    }
+
+    pub fn list_liked(&self) -> Vec<Track> {
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        self.read_liked_unlocked()
+    }
+
+    pub fn toggle_like(&self, track: Track) -> Result<(bool, Vec<Track>), CoreError> {
+        let _guard = self.lock.lock().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_liked_unlocked();
+        let liked = if let Some(pos) = list.iter().position(|t| t.id == track.id) {
+            list.remove(pos);
+            false
+        } else {
+            list.insert(0, track);
+            true
+        };
+        self.write_json_unlocked(&self.liked_path(), &list)?;
+        Ok((liked, list))
+    }
+
+    fn read_liked_unlocked(&self) -> Vec<Track> {
+        fs::read_to_string(self.liked_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
     }
 
     fn read_history_unlocked(&self) -> Vec<HistoryEntry> {

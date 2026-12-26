@@ -163,6 +163,7 @@ impl MusicProvider for PipedClient {
             artist: resp.uploader.unwrap_or_else(|| "Unknown Artist".to_string()),
             thumbnail: resp.thumbnail_url.unwrap_or_default(),
             duration_secs: resp.duration.unwrap_or(0),
+            plays: None,
         };
 
         let related = resp
@@ -251,6 +252,7 @@ impl PipedSearchItem {
                 .unwrap_or_else(|| "Unknown Artist".to_string()),
             thumbnail: self.thumbnail,
             duration_secs: self.duration.unwrap_or(0).max(0),
+            plays: None,
         })
     }
 }
@@ -390,5 +392,6 @@ fn select_best_audio_stream(
         bitrate: chosen.bitrate,
         quality_label,
         user_agent: None,
+        content_length: None,
     })
 }

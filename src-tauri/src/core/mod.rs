@@ -61,6 +61,8 @@ pub struct Track {
     pub artist: String,
     pub thumbnail: String,
     pub duration_secs: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays: Option<String>,
 }
 
 /// Selected audio-only stream metadata.
@@ -74,6 +76,8 @@ pub struct AudioStreamInfo {
     pub quality_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<u64>,
 }
 
 /// Full stream resolution response including related tracks for autoplay.
