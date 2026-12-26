@@ -162,12 +162,15 @@ jobs:
           import re
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
-          if 'usesCleartextTraffic' not in text:
+          if 'usesCleartextTraffic' in text:
+              text = re.sub(r'android:usesCleartextTraffic="[^"]*"', 'android:usesCleartextTraffic="true"', text)
+          else:
               text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           # Ensure free portrait + landscape rotation on phones and car head units
           text = re.sub(r'android:screenOrientation="[^"]*"', 'android:screenOrientation="unspecified"', text)
           manifest.write_text(text, encoding="utf-8")
-          print("Patched AndroidManifest.xml cleanly.")
+          print("Patched AndroidManifest.xml cleanly:")
+          print(text)
           PY
 
       - name: Build Universal Android APK (arm64-v8a + armeabi-v7a)
