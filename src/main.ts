@@ -159,6 +159,11 @@ const updateBanner = document.getElementById("update-banner") as HTMLDivElement;
 const updateBannerText = document.getElementById("update-banner-text") as HTMLSpanElement;
 const updateActionBtn = document.getElementById("update-action-btn") as HTMLButtonElement;
 const updateDismissBtn = document.getElementById("update-dismiss-btn") as HTMLButtonElement;
+const updateModal = document.getElementById("update-modal") as HTMLDivElement;
+const updateModalTitle = document.getElementById("update-modal-title") as HTMLHeadingElement;
+const updateModalDesc = document.getElementById("update-modal-desc") as HTMLParagraphElement;
+const updateModalLater = document.getElementById("update-modal-later") as HTMLButtonElement;
+const updateModalConfirm = document.getElementById("update-modal-confirm") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLDivElement;
 const listHeading = document.getElementById("list-heading") as HTMLHeadingElement;
 const radioChipsBar = document.getElementById("radio-chips-bar") as HTMLDivElement;
@@ -243,6 +248,7 @@ const recentPlayedIds: string[] = [];
 
 let pendingDesktopUpdate: Update | null = null;
 let pendingReleaseUpdate: ReleaseUpdateInfo | null = null;
+let dismissedUpdateVersion: string | null = null;
 let suggestions: string[] = [];
 let activeSuggestionIdx = -1;
 let suggestTimer: number | null = null;
@@ -389,12 +395,27 @@ function navigateBack(): void {
 
 backBtn.addEventListener("click", navigateBack);
 
+function showUpdatePopup(version: string, buttonLabel: string, notes?: string): void {
+  if (dismissedUpdateVersion === version) return;
+  updateModalTitle.textContent = `MioTune v${version} is ready!`;
+  updateModalDesc.textContent =
+    notes && notes.trim().length > 0
+      ? notes.trim().slice(0, 180)
+      : "A new version of MioTune is available. Update now to get the latest fixes and features.";
+  updateModalConfirm.textContent = buttonLabel;
+  updateModalConfirm.disabled = false;
+  updateModal.classList.remove("hidden");
+}
+
 async function runUpdateCheck(manual = false): Promise<void> {
   if (!isTauriEnv()) {
     if (manual) updateStatusText.textContent = "Available inside installed app only";
     return;
   }
-  if (manual) updateStatusText.textContent = "Checking for updates...";
+  if (manual) {
+    dismissedUpdateVersion = null;
+    updateStatusText.textContent = "Checking for updates...";
+  }
 
   try {
     const update = await checkDesktopUpdate();
@@ -407,6 +428,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateStatusText.textContent = `Update v${update.version} ready to install`;
       checkUpdateBtn.textContent = "Update & Restart";
       checkUpdateBtn.classList.add("active");
+      showUpdatePopup(update.version, "Update & Restart", update.body);
       return;
     }
   } catch {
@@ -426,6 +448,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
       updateStatusText.textContent = `New version v${info.latestVersion} available`;
       checkUpdateBtn.textContent = label;
       checkUpdateBtn.classList.add("active");
+      showUpdatePopup(info.latestVersion, label, info.notes);
     } else if (manual) {
       updateStatusText.textContent = `You're up to date (v${info.currentVersion})`;
     }
@@ -438,23 +461,30 @@ async function performPendingUpdate(): Promise<void> {
   if (pendingDesktopUpdate) {
     updateActionBtn.disabled = true;
     checkUpdateBtn.disabled = true;
+    updateModalConfirm.disabled = true;
     updateActionBtn.textContent = "Updating...";
     checkUpdateBtn.textContent = "Updating...";
+    updateModalConfirm.textContent = "Updating...";
     updateStatusText.textContent = "Downloading and installing update...";
+    updateModalDesc.textContent = "Downloading and installing update... MioTune will restart automatically.";
     try {
       await pendingDesktopUpdate.downloadAndInstall();
       await relaunch();
     } catch (err) {
       updateActionBtn.disabled = false;
       checkUpdateBtn.disabled = false;
+      updateModalConfirm.disabled = false;
       updateActionBtn.textContent = "Retry Update";
       checkUpdateBtn.textContent = "Retry Update";
+      updateModalConfirm.textContent = "Retry Update";
+      updateModalDesc.textContent = `Auto-update failed: ${String(err)}`;
       showStatus(`Auto-update failed: ${String(err)}`, true);
     }
     return;
   }
 
   if (pendingReleaseUpdate) {
+    updateModal.classList.add("hidden");
     const isAndroid = /android/i.test(navigator.userAgent);
     const targetUrl =
       (isAndroid ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
@@ -463,6 +493,12 @@ async function performPendingUpdate(): Promise<void> {
   }
 }
 
+updateModalLater.addEventListener("click", () => {
+  dismissedUpdateVersion =
+    pendingDesktopUpdate?.version || pendingReleaseUpdate?.latestVersion || null;
+  updateModal.classList.add("hidden");
+});
+updateModalConfirm.addEventListener("click", () => void performPendingUpdate());
 updateDismissBtn.addEventListener("click", () => updateBanner.classList.add("hidden"));
 updateActionBtn.addEventListener("click", () => void performPendingUpdate());
 checkUpdateBtn.addEventListener("click", () => {
@@ -1711,6 +1747,8 @@ if (isTauriEnv()) {
   void refreshLiked();
   void refreshPlaylists();
   void runUpdateCheck(false);
+  // Periodically check for updates every 30 minutes while running
+  window.setInterval(() => void runUpdateCheck(false), 30 * 60 * 1000);
 } else {
   showStatus("UI Preview Mode (Browser): Run the GitHub Actions Windows build to stream audio.");
 }

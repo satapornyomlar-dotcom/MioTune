@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "src-tauri/tauri.conf.json"
+      - "src-tauri/Cargo.toml"
   workflow_dispatch:
 
 permissions:

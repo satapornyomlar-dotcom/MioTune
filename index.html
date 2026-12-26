@@ -287,7 +287,7 @@
         <div class="settings-block">
           <div class="settings-row">
             <div>
-              <div class="settings-label">App Updates (v0.3.0)</div>
+              <div class="settings-label">App Updates (v0.3.1)</div>
               <div id="update-status-text" class="modal-desc">Auto-checks on startup</div>
             </div>
             <button id="check-update-btn" class="pill-btn" type="button">Check Now</button>
@@ -323,6 +323,23 @@
         <div class="modal-actions">
           <button id="modal-cancel" class="pill-btn" type="button">Close</button>
           <button id="modal-save" class="pill-btn active" type="button">Save Instances</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Centered Auto-Update Popup Modal -->
+    <div id="update-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+      <div class="modal-card update-modal-card">
+        <div class="update-modal-badge">UPDATE AVAILABLE</div>
+        <h2 id="update-modal-title" class="update-modal-title">MioTune Update</h2>
+        <p id="update-modal-desc" class="update-modal-desc">
+          A new version of MioTune is ready to install.
+        </p>
+        <div class="update-modal-actions">
+          <button id="update-modal-later" class="pill-btn outline" type="button">Later</button>
+          <button id="update-modal-confirm" class="pill-btn update-primary-btn" type="button">
+            Update &amp; Restart
+          </button>
         </div>
       </div>
     </div>
