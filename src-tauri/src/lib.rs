@@ -739,6 +739,20 @@ fn sync_overlay_state(payload: OverlaySyncPayload, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn overlay_main_set_typing(
+    typing: bool,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) {
+    state.overlay.set_main_typing(&app, typing);
+}
+
+#[tauri::command]
+fn overlay_back_to_mini(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.overlay.toggle_from_hotkey(&app);
+}
+
+#[tauri::command]
 fn overlay_return_to_previous_app(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -763,6 +777,7 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
     #[cfg(target_os = "windows")]
     {
         let state = app.state::<AppState>();
+        state.overlay.attach_main_window(app.handle());
         state.overlay.start(app.handle().clone());
     }
 
@@ -790,7 +805,7 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
                         let _ = win.set_always_on_top(false);
                         let _ = win.hide();
                     } else {
-                        state.overlay.on_main_shown_externally();
+                        state.overlay.on_main_shown_externally(app);
                         let _ = win.set_always_on_top(false);
                         let _ = win.unminimize();
                         let _ = win.show();
@@ -824,7 +839,7 @@ fn setup_desktop_features(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
             {
                 let app = tray.app_handle();
                 let state = app.state::<AppState>();
-                state.overlay.on_main_shown_externally();
+                state.overlay.on_main_shown_externally(app);
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.set_always_on_top(false);
                     let _ = win.unminimize();
@@ -1064,6 +1079,10 @@ pub fn run() {
                     }
                     api.prevent_close();
                 }
+                tauri::WindowEvent::Focused(true) => {
+                    let state = window.app_handle().state::<AppState>();
+                    state.overlay.on_main_focused(window.app_handle());
+                }
                 tauri::WindowEvent::Focused(false) => {
                     let state = window.app_handle().state::<AppState>();
                     state.overlay.on_main_blur(window.app_handle());
@@ -1107,6 +1126,8 @@ pub fn run() {
             get_overlay_config,
             set_overlay_config,
             sync_overlay_state,
+            overlay_main_set_typing,
+            overlay_back_to_mini,
             overlay_return_to_previous_app,
             prepare_for_update
         ]);

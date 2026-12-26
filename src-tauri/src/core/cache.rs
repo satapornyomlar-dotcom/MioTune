@@ -192,6 +192,10 @@ impl RollingCache {
         self.dir.join(format!("{key}.part"))
     }
 
+    fn tmp_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.tmp"))
+    }
+
     fn remember_mime(&self, key: &str, mime_type: &str) -> String {
         let clean = mime_type
             .split(';')
@@ -210,6 +214,9 @@ impl RollingCache {
             if let Some(m) = guard.get(key) {
                 return m.clone();
             }
+        }
+        if let Some(detected) = detect_mime_from_file(&self.audio_path(key)) {
+            return self.remember_mime(key, detected);
         }
         "audio/mp4".to_string()
     }
@@ -264,6 +271,10 @@ impl RollingCache {
         let final_path = self.audio_path(&key);
         if let Ok(meta) = fs::metadata(&final_path) {
             if meta.len() > 0 {
+                // Trust the real container header on disk so codec switches never break decoding
+                if let Some(detected) = detect_mime_from_file(&final_path) {
+                    self.remember_mime(&key, detected);
+                }
                 let total = self.stats().total_bytes;
                 return Ok(CacheResult {
                     key,
@@ -489,10 +500,15 @@ impl RollingCache {
 
         let cache_ref = Arc::clone(self);
         let bg_key = key.clone();
+        let bg_video_id = video_id.to_string();
         let bg_part = part_path;
+        let bg_tmp = self.tmp_path(&key);
         let bg_final = final_path;
 
         tokio::spawn(async move {
+            let mut cur_url = active.stream_url.clone();
+            let mut cur_ua = active.user_agent.clone();
+            let mut refreshed_url = false;
             let mut offset = first_len;
             let mut ok = true;
 
@@ -506,7 +522,7 @@ impl RollingCache {
                 let mut chunk_ok = false;
                 let mut eof = false;
 
-                for attempt in 0..3 {
+                for attempt in 0..4 {
                     if active.cancelled.load(Ordering::Acquire) {
                         ok = false;
                         break;
@@ -514,9 +530,9 @@ impl RollingCache {
 
                     let mut req = cache_ref
                         .http
-                        .get(&active.stream_url)
+                        .get(&cur_url)
                         .header("Range", format!("bytes={offset}-{end}"));
-                    if let Some(ua) = active.user_agent.as_deref() {
+                    if let Some(ua) = cur_ua.as_deref() {
                         req = req.header("User-Agent", ua);
                     }
 
@@ -527,8 +543,25 @@ impl RollingCache {
                             chunk_ok = true;
                             break;
                         }
+                        Ok(r) if matches!(r.status().as_u16(), 403 | 410) && !refreshed_url => {
+                            refreshed_url = true;
+                            if let Some(provider) = &cache_ref.provider {
+                                if let Ok(sel) = provider
+                                    .get_audio_stream(&bg_video_id, quality)
+                                    .await
+                                {
+                                    cur_url = sel.stream.url;
+                                    cur_ua = sel.stream.user_agent;
+                                    continue;
+                                }
+                            }
+                            if attempt < 3 {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            continue;
+                        }
                         _ => {
-                            if attempt < 2 {
+                            if attempt < 3 {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                             }
                             continue;
@@ -557,7 +590,7 @@ impl RollingCache {
                             break;
                         }
                         _ => {
-                            if attempt < 2 {
+                            if attempt < 3 {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
                             }
                         }
@@ -585,9 +618,14 @@ impl RollingCache {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 if !renamed {
-                    if fs::copy(&bg_part, &bg_final).is_ok() {
-                        let _ = fs::remove_file(&bg_part);
-                        renamed = true;
+                    // Atomic copy via .tmp -> rename so concurrent readers never see a half-copied .audio file
+                    if fs::copy(&bg_part, &bg_tmp).is_ok() {
+                        if fs::rename(&bg_tmp, &bg_final).is_ok() {
+                            let _ = fs::remove_file(&bg_part);
+                            renamed = true;
+                        } else {
+                            let _ = fs::remove_file(&bg_tmp);
+                        }
                     }
                 }
                 if renamed {
@@ -596,6 +634,7 @@ impl RollingCache {
                 active.finished.store(true, Ordering::Release);
             } else {
                 let _ = fs::remove_file(&bg_part);
+                let _ = fs::remove_file(&bg_tmp);
                 active.failed.store(true, Ordering::Release);
             }
 
@@ -1059,6 +1098,7 @@ impl RollingCache {
         let (start, end, is_partial) = compute_range(range_header, total)?;
         let mime = mime_override
             .map(ToString::to_string)
+            .or_else(|| detect_mime_from_file(path).map(|m| self.remember_mime(safe_key, m)))
             .unwrap_or_else(|| self.lookup_mime(safe_key));
         read_exact_window(path, start, end, total, &mime, is_partial)
     }
@@ -1099,6 +1139,7 @@ impl RollingCache {
         }
         let _ = fs::remove_file(self.audio_path(&key));
         let _ = fs::remove_file(self.part_path(&key));
+        let _ = fs::remove_file(self.tmp_path(&key));
     }
 
     fn list_audio_files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
@@ -1143,6 +1184,30 @@ impl RollingCache {
         }
         total
     }
+}
+
+fn detect_mime_from_file(path: &PathBuf) -> Option<&'static str> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    let n = file.read(&mut header).ok()?;
+    if n >= 4 && header[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("audio/webm");
+    }
+    if n >= 8 && &header[4..8] == b"ftyp" {
+        return Some("audio/mp4");
+    }
+    if n >= 4 && &header[0..4] == b"OggS" {
+        return Some("audio/ogg");
+    }
+    if n >= 4 && &header[0..4] == b"fLaC" {
+        return Some("audio/flac");
+    }
+    if (n >= 3 && &header[0..3] == b"ID3")
+        || (n >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0)
+    {
+        return Some("audio/mpeg");
+    }
+    None
 }
 
 fn read_raw_bytes(path: &PathBuf, start: u64, max_end: u64) -> Option<Vec<u8>> {

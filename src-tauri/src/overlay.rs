@@ -185,6 +185,7 @@ impl OverlayController {
     }
 
     pub fn start(&self, _app: AppHandle) {}
+    pub fn attach_main_window(&self, _app: &AppHandle) {}
     pub fn get_config(&self) -> OverlayConfig {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -201,11 +202,13 @@ impl OverlayController {
     pub fn sync_playback(&self, _payload: OverlaySyncPayload) {}
     pub fn toggle_from_hotkey(&self, _app: &AppHandle) {}
     pub fn hide_overlay(&self) {}
+    pub fn set_main_typing(&self, _app: &AppHandle, _typing: bool) {}
     pub fn return_to_previous_app(&self, _app: &AppHandle) -> bool {
         false
     }
+    pub fn on_main_focused(&self, _app: &AppHandle) {}
     pub fn on_main_blur(&self, _app: &AppHandle) {}
-    pub fn on_main_shown_externally(&self) {}
+    pub fn on_main_shown_externally(&self, _app: &AppHandle) {}
     pub fn destroy(&self) {}
 }
 
@@ -247,6 +250,7 @@ mod win_impl {
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
         DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     };
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
@@ -267,17 +271,23 @@ mod win_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
         LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
         SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
-        MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-        ULW_ALPHA, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        UpdateLayeredWindow, GWLP_USERDATA, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+        IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
+        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCACTIVATE, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
+
+    /// Global lock-free guard read by `main_overlay_subclass_proc` on the UI thread.
+    static MAIN_NO_ACTIVATE_GUARD: AtomicBool = AtomicBool::new(false);
+    const MAIN_SUBCLASS_ID: usize = 0x4D49_4F01;
 
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
@@ -394,6 +404,7 @@ mod win_impl {
         is_visible: AtomicBool,
         was_main_open_before_overlay: AtomicBool,
         overlay_opened_main: AtomicBool,
+        overlay_main_typing: AtomicBool,
         prev_foreground_hwnd: AtomicIsize,
         fg_after_auto_hide: AtomicIsize,
         http: Client,
@@ -423,6 +434,7 @@ mod win_impl {
                     is_visible: AtomicBool::new(false),
                     was_main_open_before_overlay: AtomicBool::new(false),
                     overlay_opened_main: AtomicBool::new(false),
+                    overlay_main_typing: AtomicBool::new(false),
                     prev_foreground_hwnd: AtomicIsize::new(0),
                     fg_after_auto_hide: AtomicIsize::new(0),
                     http,
@@ -437,6 +449,31 @@ mod win_impl {
                 .spawn(move || {
                     run_overlay_thread(shared, app);
                 });
+        }
+
+        pub fn attach_main_window(&self, app: &AppHandle) {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(h) = win.hwnd() {
+                    let hwnd = HWND(h.0 as *mut c_void);
+                    unsafe {
+                        // Enable dark Windows titlebar so MioTune blends cleanly over games
+                        let dark: i32 = 1;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_USE_IMMERSIVE_DARK_MODE,
+                            &dark as *const i32 as *const c_void,
+                            std::mem::size_of::<i32>() as u32,
+                        );
+                        // Install safe Win32 subclass to block mouse activation while in Overlay Browse Mode
+                        let _ = SetWindowSubclass(
+                            hwnd,
+                            Some(main_overlay_subclass_proc),
+                            MAIN_SUBCLASS_ID,
+                            0,
+                        );
+                    }
+                }
+            }
         }
 
         pub fn get_config(&self) -> OverlayConfig {
@@ -561,21 +598,41 @@ mod win_impl {
                 .unwrap_or(false);
 
             if main_visible {
-                // Full app is currently open (not in tray):
-                // Auto-send main window to Tray and immediately show Overlay!
-                self.shared.overlay_opened_main.store(false, Ordering::SeqCst);
+                // Full app is currently open (either normal mode OR overlay-expanded mode):
+                // Auto-send main window to Tray, clear overlay-main flags, and pop Mini Overlay!
+                let was_overlay_expanded = self
+                    .shared
+                    .overlay_opened_main
+                    .swap(false, Ordering::SeqCst);
+                let was_typing = self
+                    .shared
+                    .overlay_main_typing
+                    .swap(false, Ordering::SeqCst);
+
                 if let Some(win) = main_win {
-                    let _ = win.set_always_on_top(false);
+                    set_main_overlay_styles_win(&win, false, false);
                     let _ = win.hide();
                 }
-                // Capture the window revealed behind MioTune (Chrome / Game)
-                let exposed = self.capture_external_foreground(app);
-                self.shared
-                    .fg_after_auto_hide
-                    .store(exposed, Ordering::SeqCst);
-                self.shared
-                    .was_main_open_before_overlay
-                    .store(true, Ordering::SeqCst);
+
+                if was_overlay_expanded {
+                    // Was expanded from Overlay: return to Mini Overlay cleanly (restore game focus if typing)
+                    if was_typing {
+                        restore_previous_foreground(&self.shared, app);
+                    }
+                    self.shared
+                        .was_main_open_before_overlay
+                        .store(false, Ordering::SeqCst);
+                } else {
+                    // Was open in normal desktop mode: remember so closing Overlay can restore it
+                    let exposed = self.capture_external_foreground(app);
+                    self.shared
+                        .fg_after_auto_hide
+                        .store(exposed, Ordering::SeqCst);
+                    self.shared
+                        .was_main_open_before_overlay
+                        .store(true, Ordering::SeqCst);
+                }
+                let _ = app.emit("miotune-overlay-main", "closed");
                 self.show_overlay();
             } else if !self.shared.is_visible.load(Ordering::SeqCst) {
                 // App is in tray & Overlay hidden -> capture Chrome/Game HWND and show without stealing focus
@@ -598,43 +655,121 @@ mod win_impl {
             self.post_msg(WM_APP_HIDE);
         }
 
+        /// Toggles on-demand keyboard focus for the expanded full window (true when clicking Search/input,
+        /// false when done typing so focus snaps immediately back to the game while MioTune stays visible).
+        pub fn set_main_typing(&self, app: &AppHandle, typing: bool) {
+            if !self.shared.overlay_opened_main.load(Ordering::SeqCst) {
+                return;
+            }
+            self.shared.overlay_main_typing.store(typing, Ordering::SeqCst);
+            let Some(win) = app.get_webview_window("main") else {
+                return;
+            };
+            if typing {
+                set_main_overlay_styles_win(&win, false, true);
+                if let Ok(h) = win.hwnd() {
+                    unsafe {
+                        let _ = SetForegroundWindow(HWND(h.0 as *mut c_void));
+                    }
+                }
+                let _ = win.set_focus();
+            } else {
+                set_main_overlay_styles_win(&win, true, true);
+                restore_previous_foreground(&self.shared, app);
+            }
+        }
+
         pub fn return_to_previous_app(&self, app: &AppHandle) -> bool {
             let opened_from_overlay = self
                 .shared
                 .overlay_opened_main
                 .swap(false, Ordering::SeqCst);
+            let was_typing = self
+                .shared
+                .overlay_main_typing
+                .swap(false, Ordering::SeqCst);
             if !opened_from_overlay {
                 return false;
             }
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_always_on_top(false);
+                set_main_overlay_styles_win(&win, false, false);
                 let _ = win.hide();
             }
-            restore_previous_foreground(&self.shared, app);
+            let _ = app.emit("miotune-overlay-main", "closed");
+            if was_typing {
+                restore_previous_foreground(&self.shared, app);
+            } else {
+                // Ensure game/browser still holds foreground if WebView2 nudged it
+                let cur_fg = unsafe { GetForegroundWindow().0 as isize };
+                if cur_fg == main_hwnd_raw(app) || cur_fg == 0 {
+                    restore_previous_foreground(&self.shared, app);
+                }
+            }
             true
         }
 
-        pub fn on_main_blur(&self, app: &AppHandle) {
-            // If user clicked directly back to Chrome/Game while full app was temporarily always-on-top,
-            // drop always-on-top so MioTune never gets stuck above their active window.
-            if self.shared.overlay_opened_main.load(Ordering::Relaxed) {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_always_on_top(false);
+        pub fn on_main_focused(&self, app: &AppHandle) {
+            // Safety net: if Chromium WebView2 child HWND grabbed foreground on a non-input click
+            // while in Overlay Browse Mode, wait briefly (so an actual input click can set typing=true)
+            // and snap foreground right back to the game if still not typing!
+            if !self.shared.overlay_opened_main.load(Ordering::Relaxed)
+                || self.shared.overlay_main_typing.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            let shared = Arc::clone(&self.shared);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                if shared.overlay_opened_main.load(Ordering::SeqCst)
+                    && !shared.overlay_main_typing.load(Ordering::SeqCst)
+                {
+                    let app_inner = app_clone.clone();
+                    let _ = app_clone.run_on_main_thread(move || {
+                        if shared.overlay_opened_main.load(Ordering::SeqCst)
+                            && !shared.overlay_main_typing.load(Ordering::SeqCst)
+                        {
+                            if let Some(win) = app_inner.get_webview_window("main") {
+                                set_main_overlay_styles_win(&win, true, true);
+                            }
+                            restore_previous_foreground(&shared, &app_inner);
+                        }
+                    });
                 }
+            });
+        }
+
+        pub fn on_main_blur(&self, app: &AppHandle) {
+            // If user clicked directly back into Chrome/Game while typing in Overlay Search,
+            // smoothly return to no-activate overlay browse mode instead of staying stuck in typing mode.
+            if self.shared.overlay_opened_main.load(Ordering::Relaxed)
+                && self.shared.overlay_main_typing.swap(false, Ordering::SeqCst)
+            {
+                if let Some(win) = app.get_webview_window("main") {
+                    set_main_overlay_styles_win(&win, true, true);
+                }
+                let _ = app.emit("miotune-overlay-main", "browse");
             }
         }
 
-        pub fn on_main_shown_externally(&self) {
+        pub fn on_main_shown_externally(&self, app: &AppHandle) {
             self.shared
                 .was_main_open_before_overlay
                 .store(false, Ordering::SeqCst);
             self.shared.overlay_opened_main.store(false, Ordering::SeqCst);
+            self.shared.overlay_main_typing.store(false, Ordering::SeqCst);
+            if let Some(win) = app.get_webview_window("main") {
+                set_main_overlay_styles_win(&win, false, false);
+            }
+            let _ = app.emit("miotune-overlay-main", "closed");
             if self.shared.is_visible.load(Ordering::Relaxed) {
+                self.shared.is_visible.store(false, Ordering::SeqCst);
                 self.post_msg(WM_APP_HIDE);
             }
         }
 
         pub fn destroy(&self) {
+            MAIN_NO_ACTIVATE_GUARD.store(false, Ordering::SeqCst);
             self.shared.is_visible.store(false, Ordering::SeqCst);
             self.post_msg(WM_APP_DESTROY);
         }
@@ -710,7 +845,7 @@ mod win_impl {
             // Restore main window back to normal if user hasn't switched to a different app (e.g. a game)
             if fg_after_hide == 0 || cur_fg == fg_after_hide || cur_fg == overlay_raw {
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_always_on_top(false);
+                    set_main_overlay_styles_win(&win, false, false);
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
@@ -719,24 +854,69 @@ mod win_impl {
         }
     }
 
-    fn expand_main_from_overlay(shared: &Arc<SharedState>, app: &AppHandle, focus_search: bool) {
-        // Ensure we have the external foreground window remembered before taking focus
-        let cur_prev = shared.prev_foreground_hwnd.load(Ordering::SeqCst);
-        if cur_prev == 0 {
-            capture_external_foreground_shared(shared, app);
-        } else {
-            let fg = unsafe { GetForegroundWindow().0 as isize };
-            let main_raw = main_hwnd_raw(app);
-            let overlay_raw = shared.overlay_hwnd.load(Ordering::Relaxed);
-            if fg != 0 && fg != main_raw && fg != overlay_raw {
-                shared.prev_foreground_hwnd.store(fg, Ordering::SeqCst);
+    fn set_main_overlay_styles_win(
+        win: &tauri::WebviewWindow,
+        no_activate: bool,
+        topmost: bool,
+    ) {
+        MAIN_NO_ACTIVATE_GUARD.store(no_activate, Ordering::SeqCst);
+        if let Ok(h) = win.hwnd() {
+            let hwnd = HWND(h.0 as *mut c_void);
+            unsafe {
+                let ex = get_ex_style(hwnd);
+                let flag = WS_EX_NOACTIVATE.0 as isize;
+                let next_ex = if no_activate { ex | flag } else { ex & !flag };
+                if next_ex != ex {
+                    set_ex_style(hwnd, next_ex);
+                }
+                let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(
+                    hwnd,
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
+        }
+    }
+
+    unsafe extern "system" fn main_overlay_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _uid_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> LRESULT {
+        if MAIN_NO_ACTIVATE_GUARD.load(Ordering::Relaxed) {
+            match msg {
+                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                WM_NCACTIVATE if wparam.0 != 0 => {
+                    return DefSubclassProc(hwnd, msg, WPARAM(0), lparam);
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    fn expand_main_from_overlay(shared: &Arc<SharedState>, app: &AppHandle, focus_search: bool) {
+        // Remember the current external foreground window (Game / Chrome)
+        let fg = unsafe { GetForegroundWindow().0 as isize };
+        let main_raw = main_hwnd_raw(app);
+        let overlay_raw = shared.overlay_hwnd.load(Ordering::Relaxed);
+        if fg != 0 && fg != main_raw && fg != overlay_raw {
+            shared.prev_foreground_hwnd.store(fg, Ordering::SeqCst);
         }
 
         shared
             .was_main_open_before_overlay
             .store(false, Ordering::SeqCst);
         shared.overlay_opened_main.store(true, Ordering::SeqCst);
+        shared.overlay_main_typing.store(focus_search, Ordering::SeqCst);
         shared.is_visible.store(false, Ordering::SeqCst);
 
         let raw = shared.overlay_hwnd.load(Ordering::Relaxed);
@@ -747,13 +927,35 @@ mod win_impl {
         }
 
         if let Some(win) = app.get_webview_window("main") {
-            let _ = win.set_always_on_top(true);
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-            if let Ok(h) = win.hwnd() {
-                unsafe {
-                    let _ = SetForegroundWindow(HWND(h.0 as *mut c_void));
+            if focus_search {
+                // Quick Search mode: take focus immediately so user can type into Search
+                set_main_overlay_styles_win(&win, false, true);
+                let _ = win.unminimize();
+                if let Ok(h) = win.hwnd() {
+                    unsafe {
+                        let hwnd = HWND(h.0 as *mut c_void);
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                let _ = win.set_focus();
+            } else {
+                // Overlay Browse mode: show floating on top WITHOUT stealing game focus or popping Taskbar!
+                set_main_overlay_styles_win(&win, true, true);
+                if let Ok(h) = win.hwnd() {
+                    unsafe {
+                        let hwnd = HWND(h.0 as *mut c_void);
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
         }
@@ -2022,6 +2224,16 @@ mod win_impl {
         windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, val)
     }
 
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn get_ex_style(hwnd: HWND) -> isize {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn set_ex_style(hwnd: HWND, val: isize) -> isize {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, val)
+    }
+
     #[cfg(target_pointer_width = "32")]
     unsafe fn get_user_data(hwnd: HWND) -> isize {
         windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWLP_USERDATA) as isize
@@ -2030,6 +2242,17 @@ mod win_impl {
     #[cfg(target_pointer_width = "32")]
     unsafe fn set_user_data(hwnd: HWND, val: isize) -> isize {
         windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, GWLP_USERDATA, val as i32)
+            as isize
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn get_ex_style(hwnd: HWND) -> isize {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWL_EXSTYLE) as isize
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn set_ex_style(hwnd: HWND, val: isize) -> isize {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, GWL_EXSTYLE, val as i32)
             as isize
     }
 

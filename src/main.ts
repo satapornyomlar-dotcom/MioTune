@@ -377,6 +377,9 @@ const overlayShortcutResetBtn = document.getElementById(
 const overlayShortcutHint = document.getElementById(
   "overlay-shortcut-hint"
 ) as HTMLDivElement;
+const overlayMiniBtn = document.getElementById(
+  "overlay-mini-btn"
+) as HTMLButtonElement;
 const toggleLiteUiBtn = document.getElementById("toggle-lite-ui") as HTMLButtonElement;
 const advToggleBtn = document.getElementById("adv-toggle") as HTMLButtonElement;
 const advToggleLabel = document.getElementById("adv-toggle-label") as HTMLSpanElement;
@@ -768,6 +771,42 @@ let overlayConfig: OverlayConfig = {
 };
 let isCapturingOverlayShortcut = false;
 let mainOpenedFromOverlay = false;
+let overlayTypingMode = false;
+
+function isTextInputElement(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === "TEXTAREA") return true;
+  if (el.tagName === "INPUT") {
+    const type = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return (
+      type !== "range" &&
+      type !== "checkbox" &&
+      type !== "radio" &&
+      type !== "button" &&
+      type !== "submit" &&
+      type !== "reset"
+    );
+  }
+  return false;
+}
+
+function setOverlayMainUiMode(openedFromOverlay: boolean, typing: boolean): void {
+  mainOpenedFromOverlay = openedFromOverlay;
+  overlayTypingMode = openedFromOverlay && typing;
+  if (!ANDROID_MODE) {
+    overlayMiniBtn.classList.toggle("hidden", !openedFromOverlay);
+  }
+}
+
+function releaseOverlayTypingFocus(): void {
+  if (!mainOpenedFromOverlay || !overlayTypingMode || ANDROID_MODE || !isTauriEnv()) return;
+  overlayTypingMode = false;
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  void invoke("overlay_main_set_typing", { typing: false }).catch(() => {});
+}
 
 function syncOverlayState(): void {
   if (ANDROID_MODE || !isTauriEnv()) return;
@@ -2678,11 +2717,12 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   rememberPlayedId(track.id);
 
   const reqSeq = ++playRequestSeq;
+  currentAudioLoaded = false;
 
-  // Cleanly reset WebView media pipeline before switching tracks so it never gets stuck
+  // Cleanly stop previous playback without calling load() on empty src
+  // (calling load() with empty src queues a spurious MEDIA_ERR_SRC_NOT_SUPPORTED error event)
   audioEl.pause();
   audioEl.removeAttribute("src");
-  audioEl.load();
 
   const resolvedMediaType =
     track.mediaType ??
@@ -2696,7 +2736,6 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     : track;
 
   currentTrack = activeTrack;
-  currentAudioLoaded = false;
   pendingResumeSec = null;
   pendingResumeReqSeq = reqSeq;
 
@@ -3106,6 +3145,7 @@ function renderSuggestions(): void {
       searchInput.blur();
       hideSuggestions();
       void handleSearch(text);
+      releaseOverlayTypingFocus();
     });
 
     suggestionsListEl.appendChild(btn);
@@ -3164,12 +3204,21 @@ function goHome(): void {
     });
 
     void listen<string>("miotune-overlay-main", (event) => {
-      mainOpenedFromOverlay = true;
+      if (event.payload === "closed") {
+        setOverlayMainUiMode(false, false);
+        return;
+      }
+      if (event.payload === "browse") {
+        setOverlayMainUiMode(true, false);
+        return;
+      }
+      const isSearch = event.payload === "search";
+      setOverlayMainUiMode(true, isSearch);
       closeTrackMenu();
       closePlaylistModal();
       closeSettingsModal();
       morePopover.classList.add("hidden");
-      if (event.payload === "search") {
+      if (isSearch) {
         window.requestAnimationFrame(() => {
           searchInput.focus();
           searchInput.select();
@@ -3277,6 +3326,7 @@ searchForm.addEventListener("submit", (e) => {
   searchInput.blur();
   hideSuggestions();
   void handleSearch(searchInput.value);
+  releaseOverlayTypingFocus();
 });
 
 playlistCreateBar.addEventListener("submit", (e) => {
@@ -3442,7 +3492,10 @@ audioEl.addEventListener("ended", () => {
   void playNext(true);
 });
 audioEl.addEventListener("error", () => {
-  if (!currentAudioLoaded || !currentTrack || !isTauriEnv()) return;
+  const activeSrc = audioEl.getAttribute("src") || audioEl.currentSrc;
+  if (!currentAudioLoaded || !currentTrack || !isTauriEnv() || !activeSrc) return;
+  // Ignore stale error events belonging to a previous track switch
+  if (!activeSrc.includes(`r=${playRequestSeq}`)) return;
   const failedTrack = currentTrack;
   if (recoveredTrackId === failedTrack.id) return;
   recoveredTrackId = failedTrack.id;
@@ -3601,8 +3654,12 @@ window.addEventListener("keydown", (e) => {
     }
     if (!ANDROID_MODE && isTauriEnv() && mainOpenedFromOverlay) {
       e.preventDefault();
+      if (isTyping && overlayTypingMode) {
+        releaseOverlayTypingFocus();
+        return;
+      }
       if (isTyping) searchInput.blur();
-      mainOpenedFromOverlay = false;
+      setOverlayMainUiMode(false, false);
       void invoke<boolean>("overlay_return_to_previous_app").catch(() => {});
       return;
     }
@@ -3754,6 +3811,44 @@ overlayShortcutResetBtn.addEventListener("click", () => {
   void saveOverlaySettings(overlayConfig.enabled, "Alt+M");
 });
 
+overlayMiniBtn.addEventListener("click", () => {
+  if (ANDROID_MODE || !isTauriEnv()) return;
+  setOverlayMainUiMode(false, false);
+  void invoke("overlay_back_to_mini").catch(() => {});
+});
+
+// On-demand focus for Overlay Browse Mode:
+// Clicking any text input (Search, Playlist name, etc.) acquires focus so you can type;
+// clicking songs/tabs/sliders keeps focus on the game (and releases focus if you were typing).
+if (!ANDROID_MODE && isTauriEnv()) {
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!mainOpenedFromOverlay) return;
+      const target = e.target as HTMLElement | null;
+      const textInput = isTextInputElement(target)
+        ? target
+        : (target?.closest("input, textarea, [contenteditable='true']") as HTMLElement | null);
+
+      if (textInput && isTextInputElement(textInput)) {
+        if (!overlayTypingMode) {
+          overlayTypingMode = true;
+          void invoke("overlay_main_set_typing", { typing: true })
+            .then(() => {
+              textInput.focus();
+            })
+            .catch(() => {});
+        }
+      } else if (overlayTypingMode) {
+        // Clicking inside autocomplete suggestions will fill & submit search itself
+        if (target?.closest("#suggestions-list")) return;
+        releaseOverlayTypingFocus();
+      }
+    },
+    true
+  );
+}
+
 toggleLiteUiBtn.addEventListener("click", () => {
   applyLiteUi(!liteUiEnabled, true);
   showToast(liteUiEnabled ? "Lite UI Mode enabled" : "Lite UI Mode disabled");
@@ -3843,12 +3938,21 @@ if (isTauriEnv()) {
     });
 
     void listen<string>("miotune-overlay-main", (event) => {
-      mainOpenedFromOverlay = true;
+      if (event.payload === "closed") {
+        setOverlayMainUiMode(false, false);
+        return;
+      }
+      if (event.payload === "browse") {
+        setOverlayMainUiMode(true, false);
+        return;
+      }
+      const isSearch = event.payload === "search";
+      setOverlayMainUiMode(true, isSearch);
       closeTrackMenu();
       closePlaylistModal();
       closeSettingsModal();
       morePopover.classList.add("hidden");
-      if (event.payload === "search") {
+      if (isSearch) {
         window.requestAnimationFrame(() => {
           searchInput.focus();
           searchInput.select();

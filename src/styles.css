@@ -1529,6 +1529,17 @@ body.lite-ui .topbar {
   color: #ff6b81;
 }
 
+.overlay-mini-btn {
+  border-color: rgba(255, 0, 51, 0.55);
+  background-color: var(--accent-soft);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.overlay-mini-btn:hover {
+  background-color: rgba(255, 0, 51, 0.32);
+}
+
 .modal-desc {
   font-size: 12px;
   color: var(--text-secondary);
