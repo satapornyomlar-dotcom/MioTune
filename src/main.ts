@@ -210,6 +210,7 @@ const VOLUME_STORAGE_KEY = "miotune_volume_slider";
 const LAST_TRACK_STORAGE_KEY = "miotune_last_track";
 const AUDIO_FX_STORAGE_KEY = "miotune_audio_fx_v1";
 const LITE_UI_STORAGE_KEY = "miotune_lite_ui_v1";
+const CAR_UI_STORAGE_KEY = "miotune_car_ui_v1";
 const RESUME_POS_STORAGE_KEY = "miotune_resume_pos_v1";
 const LONG_RESUME_MIN_SECS = 15 * 60; // Auto-resume tracks longer than 15 minutes
 const PODCAST_UPNEXT_MAX = 8;
@@ -389,6 +390,7 @@ const overlayMiniBtn = document.getElementById(
   "overlay-mini-btn"
 ) as HTMLButtonElement;
 const toggleLiteUiBtn = document.getElementById("toggle-lite-ui") as HTMLButtonElement;
+const toggleCarUiBtn = document.getElementById("toggle-car-ui") as HTMLButtonElement | null;
 const advToggleBtn = document.getElementById("adv-toggle") as HTMLButtonElement;
 const advToggleLabel = document.getElementById("adv-toggle-label") as HTMLSpanElement;
 const advChevron = document.getElementById("adv-chevron") as HTMLSpanElement;
@@ -538,8 +540,24 @@ function loadLiteUi(): boolean {
   }
 }
 
+function loadCarUi(): boolean {
+  if (!ANDROID_MODE) return false;
+  try {
+    const saved = localStorage.getItem(CAR_UI_STORAGE_KEY);
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch {
+    // Fall through to auto-detect
+  }
+  // Auto-enable on tablets / car head units (shortest side >= 450 CSS px), keep compact on small phones
+  const shortSide = Math.min(window.innerWidth, window.innerHeight);
+  const longSide = Math.max(window.innerWidth, window.innerHeight);
+  return shortSide >= 450 && longSide >= 760;
+}
+
 let audioFx: AudioFxState = loadAudioFx();
 let liteUiEnabled: boolean = loadLiteUi();
+let carUiEnabled: boolean = loadCarUi();
 
 let audioCtx: AudioContext | null = null;
 let audioSourceNode: MediaElementAudioSourceNode | null = null;
@@ -739,6 +757,19 @@ function applyLiteUi(enabled: boolean, save = true): void {
   if (save) {
     try {
       localStorage.setItem(LITE_UI_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+function applyCarUi(enabled: boolean, save = true): void {
+  carUiEnabled = ANDROID_MODE && enabled;
+  document.body.classList.toggle("car-ui", carUiEnabled);
+  toggleCarUiBtn?.setAttribute("aria-checked", String(carUiEnabled));
+  if (save && ANDROID_MODE) {
+    try {
+      localStorage.setItem(CAR_UI_STORAGE_KEY, carUiEnabled ? "1" : "0");
     } catch {
       // Ignore storage errors
     }
@@ -2838,6 +2869,7 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     }
     updateLikeButtonUi();
     syncPodcastControlsUi();
+    syncMediaSessionMetadata(selection.track);
     syncOverlayState();
 
     const codecLabel = selection.stream.codec
@@ -3528,8 +3560,175 @@ function tryApplyPendingResume(finalAttempt: boolean): void {
   }
 }
 
+
+let lastMediaNavMs = 0;
+
+function triggerMediaTrackAction(direction: "next" | "prev"): void {
+  const now = Date.now();
+  if (now - lastMediaNavMs < 250) return;
+  lastMediaNavMs = now;
+  if (direction === "next") {
+    void playNext(false);
+  } else {
+    playPrev();
+  }
+}
+
+function notifyAndroidNativeMedia(track: Track | null, isPlaying: boolean): void {
+  if (!ANDROID_MODE) return;
+  try {
+    const bridge = (
+      window as unknown as {
+        MioTuneAndroid?: {
+          updatePlayback?: (title: string, artist: string, playing: boolean) => void;
+        };
+      }
+    ).MioTuneAndroid;
+    if (bridge && typeof bridge.updatePlayback === "function") {
+      bridge.updatePlayback(
+        track?.title || "MioTune",
+        track?.artist || "",
+        isPlaying
+      );
+    }
+  } catch {
+    // Ignore if native Android bridge is not present
+  }
+}
+
+function syncMediaSessionMetadata(track: Track | null): void {
+  const isPlaying = currentAudioLoaded && !audioEl.paused && !audioEl.ended;
+  notifyAndroidNativeMedia(track, isPlaying);
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  try {
+    if (!track) {
+      navigator.mediaSession.metadata = null;
+      return;
+    }
+    const artwork: MediaImage[] = track.thumbnail
+      ? [{ src: track.thumbnail, sizes: "512x512", type: "image/jpeg" }]
+      : [];
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || "MioTune",
+      artist: track.artist || "",
+      album: "MioTune",
+      artwork,
+    });
+  } catch {
+    // Ignore on WebViews without full MediaMetadata support
+  }
+}
+
+function syncMediaSessionPlaybackState(): void {
+  const isPlaying = currentAudioLoaded && !audioEl.paused && !audioEl.ended;
+  notifyAndroidNativeMedia(currentTrack, isPlaying);
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  try {
+    navigator.mediaSession.playbackState = isPlaying
+      ? "playing"
+      : currentTrack
+      ? "paused"
+      : "none";
+    const dur = getActiveDuration();
+    if (
+      currentAudioLoaded &&
+      dur > 0 &&
+      Number.isFinite(audioEl.currentTime) &&
+      typeof navigator.mediaSession.setPositionState === "function"
+    ) {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: audioEl.playbackRate || 1,
+        position: Math.max(0, Math.min(dur, audioEl.currentTime)),
+      });
+    }
+  } catch {
+    // Ignore unsupported MediaSession position state
+  }
+}
+
+function initMediaSessionHandlers(): void {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  const setHandler = (
+    action: MediaSessionAction,
+    handler: MediaSessionActionHandler | null
+  ): void => {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {
+      // Ignore unsupported action on older WebViews
+    }
+  };
+  setHandler("play", () => {
+    resumeAudioCtxIfNeeded();
+    if (currentAudioLoaded && audioEl.src) {
+      void audioEl.play();
+    } else if (currentTrack) {
+      recoveredTrackId = null;
+      recoveryAttempts = 0;
+      void playTrack(currentTrack, { resetQueue: upNextQueue.length === 0 });
+    }
+  });
+  setHandler("pause", () => {
+    audioEl.pause();
+  });
+  setHandler("previoustrack", () => {
+    triggerMediaTrackAction("prev");
+  });
+  setHandler("nexttrack", () => {
+    triggerMediaTrackAction("next");
+  });
+  setHandler("seekbackward", (details) => {
+    if (!currentAudioLoaded) return;
+    const offset = details.seekOffset || 10;
+    audioEl.currentTime = Math.max(0, audioEl.currentTime - offset);
+    syncMediaSessionPlaybackState();
+  });
+  setHandler("seekforward", (details) => {
+    const dur = getActiveDuration();
+    if (!currentAudioLoaded || dur <= 0) return;
+    const offset = details.seekOffset || 10;
+    audioEl.currentTime = Math.min(dur, audioEl.currentTime + offset);
+    syncMediaSessionPlaybackState();
+  });
+  setHandler("seekto", (details) => {
+    const dur = getActiveDuration();
+    if (!currentAudioLoaded || dur <= 0 || typeof details.seekTime !== "number") return;
+    audioEl.currentTime = Math.max(0, Math.min(dur, details.seekTime));
+    syncMediaSessionPlaybackState();
+  });
+}
+
+initMediaSessionHandlers();
+
+// Native Android MediaSession / Steering Wheel Control entry point (called from MainActivity.kt)
+(
+  window as unknown as { __miotuneMediaAction?: (action: string) => void }
+).__miotuneMediaAction = (action: string): void => {
+  if (action === "next") {
+    triggerMediaTrackAction("next");
+  } else if (action === "prev") {
+    triggerMediaTrackAction("prev");
+  } else if (action === "play") {
+    resumeAudioCtxIfNeeded();
+    if (currentAudioLoaded && audioEl.src) {
+      void audioEl.play();
+    } else if (currentTrack) {
+      recoveredTrackId = null;
+      recoveryAttempts = 0;
+      void playTrack(currentTrack, { resetQueue: upNextQueue.length === 0 });
+    }
+  } else if (action === "pause") {
+    audioEl.pause();
+  } else if (action === "toggle") {
+    togglePlay();
+  }
+};
+
 audioEl.addEventListener("loadedmetadata", () => {
   tryApplyPendingResume(false);
+  syncMediaSessionMetadata(currentTrack);
+  syncMediaSessionPlaybackState();
   syncOverlayState();
 });
 audioEl.addEventListener("canplay", () => tryApplyPendingResume(true));
@@ -3545,13 +3744,19 @@ audioEl.addEventListener("play", () => {
 audioEl.addEventListener("playing", () => {
   recoveredTrackId = null;
   recoveryAttempts = 0;
+  syncMediaSessionMetadata(currentTrack);
+  syncMediaSessionPlaybackState();
 });
 audioEl.addEventListener("pause", () => {
   setPlayIcon(false);
   maybeSaveResumePosition(true);
+  syncMediaSessionPlaybackState();
   syncOverlayState();
 });
-audioEl.addEventListener("seeked", () => syncOverlayState());
+audioEl.addEventListener("seeked", () => {
+  syncMediaSessionPlaybackState();
+  syncOverlayState();
+});
 audioEl.addEventListener("ended", () => {
   syncOverlayState();
   void playNext(true);
@@ -3769,6 +3974,33 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
+  // Hardware / Steering-wheel media keys work even if an input has focus
+  if (e.key === "MediaTrackNext" || e.keyCode === 176) {
+    e.preventDefault();
+    triggerMediaTrackAction("next");
+    return;
+  }
+  if (e.key === "MediaTrackPrevious" || e.keyCode === 177) {
+    e.preventDefault();
+    triggerMediaTrackAction("prev");
+    return;
+  }
+  if (e.key === "MediaPlayPause" || e.keyCode === 179) {
+    e.preventDefault();
+    togglePlay();
+    return;
+  }
+  if (e.key === "MediaPlay") {
+    e.preventDefault();
+    if (audioEl.paused) togglePlay();
+    return;
+  }
+  if (e.key === "MediaPause") {
+    e.preventDefault();
+    if (!audioEl.paused) audioEl.pause();
+    return;
+  }
+
   if (isTyping) return;
 
   if (e.key === "/") {
@@ -3777,12 +4009,22 @@ window.addEventListener("keydown", (e) => {
   } else if (e.code === "Space" && tag !== "BUTTON") {
     e.preventDefault();
     togglePlay();
-  } else if (e.key === "ArrowRight" && currentAudioLoaded && audioEl.duration) {
-    e.preventDefault();
-    audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5);
-  } else if (e.key === "ArrowLeft" && currentAudioLoaded) {
-    e.preventDefault();
-    audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
+  } else if (e.key === "ArrowRight") {
+    if (ANDROID_MODE) {
+      e.preventDefault();
+      triggerMediaTrackAction("next");
+    } else if (currentAudioLoaded && audioEl.duration) {
+      e.preventDefault();
+      audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5);
+    }
+  } else if (e.key === "ArrowLeft") {
+    if (ANDROID_MODE) {
+      e.preventDefault();
+      triggerMediaTrackAction("prev");
+    } else if (currentAudioLoaded) {
+      e.preventDefault();
+      audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
+    }
   } else if (e.key.toLowerCase() === "m") {
     muteBtn.click();
   }
@@ -3967,6 +4209,11 @@ if (!ANDROID_MODE && isTauriEnv()) {
 toggleLiteUiBtn.addEventListener("click", () => {
   applyLiteUi(!liteUiEnabled, true);
   showToast(liteUiEnabled ? "Lite UI Mode enabled" : "Lite UI Mode disabled");
+});
+
+toggleCarUiBtn?.addEventListener("click", () => {
+  applyCarUi(!carUiEnabled, true);
+  showToast(carUiEnabled ? "Car / Tablet Large UI enabled" : "Car / Tablet Large UI disabled");
 });
 
 advToggleBtn.addEventListener("click", () => {
@@ -4157,6 +4404,7 @@ if (isTauriEnv()) {
 }
 
 applyLiteUi(liteUiEnabled, false);
+applyCarUi(carUiEnabled, false);
 applyAudioFx(false, false);
 applySliderVolume(sliderVolume, false);
 restoreLastTrack();

@@ -39,6 +39,10 @@ body.is-android .desktop-only {
   display: none !important;
 }
 
+body:not(.is-android) .android-only {
+  display: none !important;
+}
+
 /* Lite UI Mode: strip gradients, shadows, blur & transitions for low-spec phones & car units */
 body.lite-ui *,
 body.lite-ui *::before,
@@ -1992,5 +1996,160 @@ body.is-android .app-shell {
     width: 40px;
     height: 40px;
     opacity: 1;
+  }
+}
+
+/* Tier 5: Android Car / Tablet Large UI (controlled by persistent Settings toggle; small phones stay compact) */
+@media (orientation: landscape) {
+  body.is-android.car-ui {
+    --player-height: 112px;
+    --sidebar-width: 224px;
+  }
+
+  body.is-android.car-ui .topbar {
+    padding: 12px 20px;
+    gap: 14px;
+  }
+
+  body.is-android.car-ui .brand {
+    font-size: 20px;
+    padding: 6px 10px 6px 4px;
+  }
+
+  body.is-android.car-ui .search-input {
+    font-size: 16px;
+    padding: 11px 16px;
+  }
+
+  body.is-android.car-ui .sidebar {
+    width: var(--sidebar-width);
+    padding: 10px 10px calc(var(--player-height) + 14px);
+    gap: 4px;
+  }
+
+  body.is-android.car-ui .nav-item {
+    padding: 12px 14px;
+    font-size: 16px;
+    gap: 12px;
+  }
+
+  body.is-android.car-ui .nav-item svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  body.is-android.car-ui .content {
+    padding: 18px 24px calc(var(--player-height) + 28px);
+  }
+
+  body.is-android.car-ui .track-row {
+    padding: 12px 12px;
+    gap: 14px;
+  }
+
+  body.is-android.car-ui .track-thumb {
+    width: 52px;
+    height: 52px;
+  }
+
+  body.is-android.car-ui .track-title {
+    font-size: 16px;
+  }
+
+  body.is-android.car-ui .track-meta {
+    font-size: 13.5px;
+  }
+
+  body.is-android.car-ui .row-action-btn {
+    width: 46px;
+    height: 46px;
+    opacity: 1;
+  }
+
+  body.is-android.car-ui .progress-wrap {
+    height: 24px;
+  }
+
+  body.is-android.car-ui .seek-bar {
+    height: 8px;
+  }
+
+  body.is-android.car-ui .seek-bar::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+  }
+
+  body.is-android.car-ui .player-inner {
+    padding: 0 20px 10px;
+    gap: 16px;
+  }
+
+  body.is-android.car-ui .np-thumb {
+    width: 60px;
+    height: 60px;
+  }
+
+  body.is-android.car-ui .np-title {
+    font-size: 16.5px;
+  }
+
+  body.is-android.car-ui .np-artist-btn {
+    font-size: 14px;
+  }
+
+  body.is-android.car-ui .player-controls {
+    gap: 14px;
+  }
+
+  body.is-android.car-ui .ctrl-btn {
+    width: 60px;
+    height: 60px;
+  }
+
+  body.is-android.car-ui .ctrl-btn svg {
+    width: 30px;
+    height: 30px;
+  }
+
+  body.is-android.car-ui .ctrl-play {
+    width: 72px;
+    height: 72px;
+  }
+
+  body.is-android.car-ui .ctrl-play svg {
+    width: 36px;
+    height: 36px;
+  }
+
+  body.is-android.car-ui .ctrl-sm {
+    width: 48px;
+    height: 48px;
+  }
+
+  body.is-android.car-ui .ctrl-sm svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  body.is-android.car-ui .ctrl-skip {
+    min-width: 54px;
+    height: 46px;
+    font-size: 15px;
+    padding: 0 12px;
+  }
+
+  body.is-android.car-ui .time-display {
+    font-size: 14.5px;
+  }
+
+  body.is-android.car-ui .action-pill {
+    padding: 10px 15px;
+    font-size: 14.5px;
+    gap: 7px;
+  }
+
+  body.is-android.car-ui .action-pill svg {
+    width: 20px;
+    height: 20px;
   }
 }
