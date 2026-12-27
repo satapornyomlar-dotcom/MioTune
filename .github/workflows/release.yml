@@ -168,11 +168,53 @@ jobs:
               text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           # Ensure free portrait + landscape rotation on phones and car head units
           text = re.sub(r'android:screenOrientation="[^"]*"', 'android:screenOrientation="unspecified"', text)
+          # Allow in-app APK updater to invoke Android's system package installer
+          if 'REQUEST_INSTALL_PACKAGES' not in text:
+              text = text.replace(
+                  '<application',
+                  '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application',
+                  1,
+              )
+          if 'MioTuneFileProvider' not in text:
+              provider_xml = (
+                  '        <provider\n'
+                  '            android:name=".MioTuneFileProvider"\n'
+                  '            android:authorities="${applicationId}.updateprovider"\n'
+                  '            android:exported="false"\n'
+                  '            android:grantUriPermissions="true">\n'
+                  '            <meta-data\n'
+                  '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+                  '                android:resource="@xml/miotune_file_paths" />\n'
+                  '        </provider>\n'
+                  '    </application>'
+              )
+              text = text.replace('</application>', provider_xml, 1)
           manifest.write_text(text, encoding="utf-8")
           print("Patched AndroidManifest.xml cleanly:")
           print(text)
+
+          xml_dir = Path("src-tauri/gen/android/app/src/main/res/xml")
+          xml_dir.mkdir(parents=True, exist_ok=True)
+          (xml_dir / "miotune_file_paths.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<paths xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <cache-path name="miotune_updates" path="updates/" />\n'
+              '    <cache-path name="miotune_cache" path="." />\n'
+              '    <external-cache-path name="miotune_ext_cache" path="." />\n'
+              '    <files-path name="miotune_files" path="." />\n'
+              '</paths>\n',
+              encoding="utf-8",
+          )
+
+          java_pkg_dir = Path("src-tauri/gen/android/app/src/main/java/com/miotune/app")
+          (java_pkg_dir / "MioTuneFileProvider.kt").write_text(
+              'package com.miotune.app\n\n'
+              'import androidx.core.content.FileProvider\n\n'
+              'class MioTuneFileProvider : FileProvider()\n',
+              encoding="utf-8",
+          )
           import textwrap
-          main_act = Path("src-tauri/gen/android/app/src/main/java/com/miotune/app/MainActivity.kt")
+          main_act = java_pkg_dir / "MainActivity.kt"
           if main_act.exists():
               kt_code = textwrap.dedent("""\
               package com.miotune.app
@@ -181,12 +223,17 @@ jobs:
               import android.media.MediaMetadata
               import android.media.session.MediaSession
               import android.media.session.PlaybackState
+              import android.net.Uri
+              import android.os.Build
               import android.os.Bundle
+              import android.provider.Settings
               import android.view.KeyEvent
               import android.view.View
               import android.view.ViewGroup
               import android.webkit.JavascriptInterface
               import android.webkit.WebView
+              import androidx.core.content.FileProvider
+              import java.io.File
 
               class MainActivity : TauriActivity() {
                 private var mediaSession: MediaSession? = null
@@ -363,6 +410,41 @@ jobs:
                       updateNativePlaybackState(isPlaying)
                     }
                   }
+
+                  @JavascriptInterface
+                  fun installApk(filePath: String): String {
+                    return try {
+                      val apkFile = File(filePath)
+                      if (!apkFile.exists() || apkFile.length() < 100000L) {
+                        return "error:APK file missing or corrupted"
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                        val settingsIntent = Intent(
+                          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                          Uri.parse("package:$packageName")
+                        ).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(settingsIntent)
+                        return "permission_required"
+                      }
+                      val uri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "${packageName}.updateprovider",
+                        apkFile
+                      )
+                      val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      startActivity(installIntent)
+                      "launched"
+                    } catch (e: Exception) {
+                      val errMsg = e.message ?: "install_failed"
+                      "error:$errMsg"
+                    }
+                  }
                 }
               }
               """)
@@ -372,11 +454,14 @@ jobs:
               print("WARNING: MainActivity.kt not found at:", main_act)
           PY
 
-      - name: Build Universal Android APK (arm64-v8a + armeabi-v7a)
+      - name: Build Android APKs (Universal + ABI Splits: arm64 & armv7)
         if: steps.check_ver.outputs.skip != 'true'
-        run: npx tauri android build --apk --ci --target aarch64 armv7
+        shell: bash
+        run: |
+          npx tauri android build --apk --ci --target aarch64 armv7
+          npx tauri android build --apk --ci --target aarch64 armv7 --split-per-abi
 
-      - name: Align & Sign Universal APK
+      - name: Align & Sign Android APKs (arm64, armv7, universal)
         if: steps.check_ver.outputs.skip != 'true'
         shell: bash
         env:
@@ -386,13 +471,9 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           VER="${{ steps.check_ver.outputs.version }}"
-          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*universal*release*.apk" | head -n 1)
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "ERROR: Universal release APK not found!"
-            find src-tauri/gen/android/app/build/outputs/apk -type f
-            exit 1
-          fi
-          echo "Found APK: $UNSIGNED_APK"
+          APK_ROOT="src-tauri/gen/android/app/build/outputs/apk"
+          echo "Built APK outputs:"
+          find "$APK_ROOT" -name "*.apk" -type f
 
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "ERROR: Missing GitHub Secret ANDROID_KEYSTORE_BASE64."
@@ -402,52 +483,80 @@ jobs:
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
           echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/miotune-release.jks
 
-          "${BUILD_TOOLS}/zipalign" -v -p 4 "$UNSIGNED_APK" /tmp/miotune-aligned.apk
-          OUT_APK="MioTune-v${VER}-android-universal.apk"
-          "${BUILD_TOOLS}/apksigner" sign \
-            --ks /tmp/miotune-release.jks \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --key-pass env:ANDROID_KEY_PASSWORD \
-            --out "$OUT_APK" \
-            /tmp/miotune-aligned.apk
+          sign_apk() {
+            local IN_APK="$1"
+            local OUT_NAME="$2"
+            if [ -z "$IN_APK" ] || [ ! -f "$IN_APK" ]; then
+              echo "Skipping missing APK for $OUT_NAME"
+              return 0
+            fi
+            echo "Aligning & signing $IN_APK -> $OUT_NAME"
+            rm -f /tmp/miotune-aligned.apk
+            "${BUILD_TOOLS}/zipalign" -v -p 4 "$IN_APK" /tmp/miotune-aligned.apk
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks /tmp/miotune-release.jks \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$OUT_NAME" \
+              /tmp/miotune-aligned.apk
+            "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_NAME"
+          }
 
-          "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_APK"
+          UNIVERSAL_APK=$(find "$APK_ROOT" -name "*universal*release*.apk" | head -n 1)
+          ARM64_APK=$(find "$APK_ROOT" \( -name "*arm64*release*.apk" -o -name "*aarch64*release*.apk" \) | head -n 1)
+          ARMV7_APK=$(find "$APK_ROOT" \( -name "*arm-*release*.apk" -o -name "*armv7*release*.apk" -o -name "*armeabi*release*.apk" \) | head -n 1)
+
+          sign_apk "$ARM64_APK" "MioTune-v${VER}-android-arm64.apk"
+          sign_apk "$ARMV7_APK" "MioTune-v${VER}-android-armv7.apk"
+          sign_apk "$UNIVERSAL_APK" "MioTune-v${VER}-android-universal.apk"
+
           rm -f /tmp/miotune-release.jks /tmp/miotune-aligned.apk
-          ls -lh "$OUT_APK"
 
-      - name: Stage Signed Android APK Artifact
+          SIGNED_COUNT=$(ls MioTune-v${VER}-android-*.apk 2>/dev/null | wc -l)
+          if [ "$SIGNED_COUNT" -eq 0 ]; then
+            echo "ERROR: No signed Android APKs were produced!"
+            exit 1
+          fi
+          ls -lh MioTune-v${VER}-android-*.apk
+
+      - name: Stage Signed Android APK Artifacts
         if: steps.check_ver.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: android-universal-apk
-          path: MioTune-v*-android-universal.apk
+          name: android-apks
+          path: MioTune-v*-android-*.apk
           retention-days: 1
 
   attach-android-release:
-    name: Attach Android APK to GitHub Release
+    name: Attach Android APKs to GitHub Release
     runs-on: ubuntu-latest
     needs: [publish-tauri, publish-android]
     permissions:
       contents: write
     if: always() && needs.publish-android.result == 'success' && needs.publish-android.outputs.skip != 'true'
     steps:
-      - name: Download Signed Android APK Artifact
+      - name: Download Signed Android APK Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: android-universal-apk
+          name: android-apks
 
-      - name: Upload Signed Android APK to GitHub Release
+      - name: Upload Signed Android APKs to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.publish-android.outputs.tag }}
         run: |
-          APK=$(ls MioTune-v*-android-universal.apk | head -n 1)
-          echo "Attaching $APK to $REPO release $TAG..."
+          shopt -s nullglob
+          APKS=(MioTune-v*-android-*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then
+            echo "ERROR: No Android APK artifacts found to upload!"
+            exit 1
+          fi
+          echo "Attaching ${APKS[*]} to $REPO release $TAG..."
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --repo "$REPO" --clobber
+            gh release upload "$TAG" "${APKS[@]}" --repo "$REPO" --clobber
           else
-            gh release create "$TAG" "$APK" --repo "$REPO" --title "MioTune $TAG" --notes "Android Universal APK release."
+            gh release create "$TAG" "${APKS[@]}" --repo "$REPO" --title "MioTune $TAG" --notes "Android APKs (arm64, armv7, universal)."
           fi

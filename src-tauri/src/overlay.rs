@@ -36,6 +36,16 @@ impl Default for OverlayConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OverlayPlaylistItem {
+    pub id: String,
+    pub name: String,
+    pub track_count: usize,
+    #[serde(default)]
+    pub is_liked: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OverlaySyncPayload {
     pub track_id: Option<String>,
     pub title: String,
@@ -45,6 +55,14 @@ pub struct OverlaySyncPayload {
     pub position_secs: f64,
     pub is_playing: bool,
     pub volume: f32,
+    #[serde(default)]
+    pub shuffle_enabled: bool,
+    #[serde(default)]
+    pub repeat_mode: String,
+    #[serde(default)]
+    pub active_playlist_id: Option<String>,
+    #[serde(default)]
+    pub playlists: Vec<OverlayPlaylistItem>,
 }
 
 pub fn load_overlay_config(data_dir: &Path) -> OverlayConfig {
@@ -238,13 +256,13 @@ impl OverlayController {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        save_overlay_config, OverlayConfig, OverlaySyncPayload, MAX_OVERLAY_OPACITY,
-        MIN_OVERLAY_OPACITY,
+        save_overlay_config, OverlayConfig, OverlayPlaylistItem, OverlaySyncPayload,
+        MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY,
     };
     use reqwest::Client;
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager};
@@ -315,6 +333,10 @@ mod win_impl {
 
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
+    const WM_NCLBUTTONUP_MSG: u32 = 0x00A2;
+    const WM_SYSCOMMAND_MSG: u32 = 0x0112;
+    const SC_MINIMIZE_CMD: usize = 0xF020;
+    const SC_CLOSE_CMD: usize = 0xF060;
     const WM_APP_SHOW: u32 = WM_APP + 1;
     const WM_APP_HIDE: u32 = WM_APP + 2;
     const WM_APP_REDRAW: u32 = WM_APP + 3;
@@ -329,8 +351,11 @@ mod win_impl {
     const CARD_W: f32 = 282.0;
     const OPACITY_STRIP_W: f32 = 34.0;
     const CARD_H: f32 = 198.0;
-    const WIN_H: f32 = CARD_H + PAD * 2.0; // 218 DIP
     const CARD_R: f32 = 12.0;
+
+    const PL_DRAWER_HEADER_H: f32 = 24.0;
+    const PL_ROW_H: f32 = 34.0;
+    const PL_MAX_VISIBLE_ROWS: usize = 4;
 
     const HEADER_H: f32 = 34.0;
     const ART_SIZE: f32 = 40.0;
@@ -355,8 +380,10 @@ mod win_impl {
 
     const CTRL_Y: f32 = PAD + 139.0;
     const PLAY_CX: f32 = PAD + CARD_W * 0.5;
-    const PREV_CX: f32 = PLAY_CX - 54.0;
-    const NEXT_CX: f32 = PLAY_CX + 54.0;
+    const PREV_CX: f32 = PLAY_CX - 48.0;
+    const NEXT_CX: f32 = PLAY_CX + 48.0;
+    const SHUF_CX: f32 = PREV_CX - 46.0;
+    const REP_CX: f32 = NEXT_CX + 46.0;
 
     const FOOTER_DIV_Y: f32 = PAD + 165.0;
     const VOL_Y: f32 = PAD + 181.0;
@@ -368,17 +395,22 @@ mod win_impl {
     enum HitZone {
         None,
         Drag,
+        PlaylistsBtn,
         SearchBtn,
         ExpandBtn,
         CloseBtn,
         OpacityToggleBtn,
         OpacityBar,
         SeekBar,
+        ShuffleBtn,
         PrevBtn,
         PlayBtn,
         NextBtn,
+        RepeatBtn,
         MuteBtn,
         VolBar,
+        PlaylistDrawer,
+        PlaylistItem(usize),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +433,10 @@ mod win_impl {
         is_playing: bool,
         volume: f32,
         last_nonzero_volume: f32,
+        shuffle_enabled: bool,
+        repeat_mode: String,
+        active_playlist_id: Option<String>,
+        playlists: Vec<OverlayPlaylistItem>,
     }
 
     impl Default for PlaybackSnapshot {
@@ -415,6 +451,10 @@ mod win_impl {
                 is_playing: false,
                 volume: 0.75,
                 last_nonzero_volume: 0.75,
+                shuffle_enabled: false,
+                repeat_mode: "off".to_string(),
+                active_playlist_id: None,
+                playlists: Vec::new(),
             }
         }
     }
@@ -445,6 +485,7 @@ mod win_impl {
         was_main_open_before_overlay: AtomicBool,
         overlay_opened_main: AtomicBool,
         overlay_main_typing: AtomicBool,
+        overlay_session_seq: AtomicU64,
         prev_foreground_hwnd: AtomicIsize,
         fg_after_auto_hide: AtomicIsize,
         http: Client,
@@ -477,6 +518,7 @@ mod win_impl {
                     was_main_open_before_overlay: AtomicBool::new(false),
                     overlay_opened_main: AtomicBool::new(false),
                     overlay_main_typing: AtomicBool::new(false),
+                    overlay_session_seq: AtomicU64::new(0),
                     prev_foreground_hwnd: AtomicIsize::new(0),
                     fg_after_auto_hide: AtomicIsize::new(0),
                     http,
@@ -583,6 +625,13 @@ mod win_impl {
                 if vol > 0.005 {
                     pb.last_nonzero_volume = vol;
                 }
+                pb.shuffle_enabled = payload.shuffle_enabled;
+                pb.repeat_mode = match payload.repeat_mode.as_str() {
+                    "all" | "one" => payload.repeat_mode,
+                    _ => "off".to_string(),
+                };
+                pb.active_playlist_id = payload.active_playlist_id;
+                pb.playlists = payload.playlists;
                 if pb.thumbnail != payload.thumbnail {
                     pb.thumbnail = payload.thumbnail.clone();
                 }
@@ -652,63 +701,73 @@ mod win_impl {
                 return;
             }
 
-            let main_win = app.get_webview_window("main");
-            let main_visible = main_win
-                .as_ref()
-                .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
-                .unwrap_or(false);
+            let shared = Arc::clone(&self.shared);
+            let app_clone = app.clone();
+            let app_inner = app.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
 
-            if main_visible {
-                // Full app is currently open (either normal mode OR overlay-expanded mode):
-                // Auto-send main window to Tray, clear overlay-main flags, and pop Mini Overlay!
-                let was_overlay_expanded = self
-                    .shared
-                    .overlay_opened_main
-                    .swap(false, Ordering::SeqCst);
-                let was_typing = self
-                    .shared
-                    .overlay_main_typing
-                    .swap(false, Ordering::SeqCst);
+                let main_win = app_inner.get_webview_window("main");
+                let main_visible = main_win
+                    .as_ref()
+                    .map(is_main_window_actually_visible)
+                    .unwrap_or(false);
 
-                if let Some(win) = main_win {
-                    set_main_overlay_styles_win(&win, false, false);
-                    let _ = win.hide();
-                }
+                if main_visible || shared.overlay_opened_main.load(Ordering::SeqCst) {
+                    // Full app is currently open (either normal mode OR overlay-expanded mode):
+                    // Cleanly hide main window on the UI thread, clear overlay-main flags, and pop Mini Overlay!
+                    let was_overlay_expanded = shared
+                        .overlay_opened_main
+                        .swap(false, Ordering::SeqCst);
+                    let was_typing = shared
+                        .overlay_main_typing
+                        .swap(false, Ordering::SeqCst);
 
-                if was_overlay_expanded {
-                    // Was expanded from Overlay: return to Mini Overlay cleanly (restore game focus if typing)
-                    if was_typing {
-                        restore_previous_foreground(&self.shared, app);
+                    if let Some(win) = main_win {
+                        hide_main_window_cleanly(&win);
                     }
-                    self.shared
+
+                    if was_overlay_expanded {
+                        if was_typing {
+                            restore_previous_foreground(&shared, &app_inner);
+                        } else {
+                            let cur_fg = unsafe { GetForegroundWindow().0 as isize };
+                            if cur_fg == main_hwnd_raw(&app_inner) || cur_fg == 0 {
+                                restore_previous_foreground(&shared, &app_inner);
+                            }
+                        }
+                        shared
+                            .was_main_open_before_overlay
+                            .store(false, Ordering::SeqCst);
+                    } else {
+                        let exposed = capture_external_foreground_shared(&shared, &app_inner);
+                        shared
+                            .fg_after_auto_hide
+                            .store(exposed, Ordering::SeqCst);
+                        shared
+                            .was_main_open_before_overlay
+                            .store(true, Ordering::SeqCst);
+                    }
+                    let _ = app_inner.emit("miotune-overlay-main", "closed");
+                    shared.is_visible.store(true, Ordering::SeqCst);
+                    post_msg_shared(&shared, WM_APP_SHOW);
+                } else if !shared.is_visible.load(Ordering::SeqCst) {
+                    // App is in tray & Overlay hidden -> capture Chrome/Game HWND and show without stealing focus
+                    capture_external_foreground_shared(&shared, &app_inner);
+                    shared
                         .was_main_open_before_overlay
                         .store(false, Ordering::SeqCst);
+                    shared.is_visible.store(true, Ordering::SeqCst);
+                    post_msg_shared(&shared, WM_APP_SHOW);
                 } else {
-                    // Was open in normal desktop mode: remember so closing Overlay can restore it
-                    let exposed = self.capture_external_foreground(app);
-                    self.shared
-                        .fg_after_auto_hide
-                        .store(exposed, Ordering::SeqCst);
-                    self.shared
-                        .was_main_open_before_overlay
-                        .store(true, Ordering::SeqCst);
+                    // Overlay is visible -> close smartly
+                    hide_overlay_smart(&shared, &app_inner);
                 }
-                let _ = app.emit("miotune-overlay-main", "closed");
-                self.show_overlay();
-            } else if !self.shared.is_visible.load(Ordering::SeqCst) {
-                // App is in tray & Overlay hidden -> capture Chrome/Game HWND and show without stealing focus
-                self.capture_external_foreground(app);
-                self.shared
-                    .was_main_open_before_overlay
-                    .store(false, Ordering::SeqCst);
-                self.show_overlay();
-            } else {
-                // Overlay is visible -> close smartly
-                hide_overlay_smart(&self.shared, app);
-            }
+            });
         }
 
         pub fn hide_overlay(&self) {
+            self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
             self.shared
                 .was_main_open_before_overlay
                 .store(false, Ordering::SeqCst);
@@ -722,22 +781,32 @@ mod win_impl {
             if !self.shared.overlay_opened_main.load(Ordering::SeqCst) {
                 return;
             }
+            self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
             self.shared.overlay_main_typing.store(typing, Ordering::SeqCst);
-            let Some(win) = app.get_webview_window("main") else {
-                return;
-            };
-            if typing {
-                set_main_overlay_styles_win(&win, false, true);
-                if let Ok(h) = win.hwnd() {
-                    unsafe {
-                        let _ = SetForegroundWindow(HWND(h.0 as *mut c_void));
-                    }
+
+            let shared = Arc::clone(&self.shared);
+            let app_clone = app.clone();
+            let app_inner = app.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                if !shared.overlay_opened_main.load(Ordering::SeqCst) {
+                    return;
                 }
-                let _ = win.set_focus();
-            } else {
-                set_main_overlay_styles_win(&win, true, true);
-                restore_previous_foreground(&self.shared, app);
-            }
+                let Some(win) = app_inner.get_webview_window("main") else {
+                    return;
+                };
+                if typing {
+                    set_main_overlay_styles_win(&win, false, true);
+                    if let Ok(h) = win.hwnd() {
+                        unsafe {
+                            let _ = SetForegroundWindow(HWND(h.0 as *mut c_void));
+                        }
+                    }
+                    let _ = win.set_focus();
+                } else {
+                    set_main_overlay_styles_win(&win, true, true);
+                    restore_previous_foreground(&shared, &app_inner);
+                }
+            });
         }
 
         pub fn return_to_previous_app(&self, app: &AppHandle) -> bool {
@@ -752,48 +821,58 @@ mod win_impl {
             if !opened_from_overlay {
                 return false;
             }
-            if let Some(win) = app.get_webview_window("main") {
-                set_main_overlay_styles_win(&win, false, false);
-                let _ = win.hide();
-            }
-            let _ = app.emit("miotune-overlay-main", "closed");
-            if was_typing {
-                restore_previous_foreground(&self.shared, app);
-            } else {
-                // Ensure game/browser still holds foreground if WebView2 nudged it
-                let cur_fg = unsafe { GetForegroundWindow().0 as isize };
-                if cur_fg == main_hwnd_raw(app) || cur_fg == 0 {
-                    restore_previous_foreground(&self.shared, app);
+            self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
+
+            let shared = Arc::clone(&self.shared);
+            let app_clone = app.clone();
+            let app_inner = app.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                if let Some(win) = app_inner.get_webview_window("main") {
+                    hide_main_window_cleanly(&win);
                 }
-            }
+                let _ = app_inner.emit("miotune-overlay-main", "closed");
+                if was_typing {
+                    restore_previous_foreground(&shared, &app_inner);
+                } else {
+                    let cur_fg = unsafe { GetForegroundWindow().0 as isize };
+                    if cur_fg == main_hwnd_raw(&app_inner) || cur_fg == 0 {
+                        restore_previous_foreground(&shared, &app_inner);
+                    }
+                }
+            });
             true
         }
 
         pub fn on_main_focused(&self, app: &AppHandle) {
             // Safety net: if Chromium WebView2 child HWND grabbed foreground on a non-input click
             // while in Overlay Browse Mode, wait briefly (so an actual input click can set typing=true)
-            // and snap foreground right back to the game if still not typing!
+            // and snap foreground right back to the game ONLY if the overlay session hasn't changed!
             if !self.shared.overlay_opened_main.load(Ordering::Relaxed)
                 || self.shared.overlay_main_typing.load(Ordering::Relaxed)
             {
                 return;
             }
+            let seq = self.shared.overlay_session_seq.load(Ordering::SeqCst);
             let shared = Arc::clone(&self.shared);
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(70)).await;
-                if shared.overlay_opened_main.load(Ordering::SeqCst)
+                if shared.overlay_session_seq.load(Ordering::SeqCst) == seq
+                    && shared.overlay_opened_main.load(Ordering::SeqCst)
                     && !shared.overlay_main_typing.load(Ordering::SeqCst)
                 {
                     let app_inner = app_clone.clone();
                     let _ = app_clone.run_on_main_thread(move || {
-                        if shared.overlay_opened_main.load(Ordering::SeqCst)
+                        if shared.overlay_session_seq.load(Ordering::SeqCst) == seq
+                            && shared.overlay_opened_main.load(Ordering::SeqCst)
                             && !shared.overlay_main_typing.load(Ordering::SeqCst)
                         {
                             if let Some(win) = app_inner.get_webview_window("main") {
-                                set_main_overlay_styles_win(&win, true, true);
+                                if is_main_window_actually_visible(&win) {
+                                    set_main_overlay_styles_win(&win, true, true);
+                                    restore_previous_foreground(&shared, &app_inner);
+                                }
                             }
-                            restore_previous_foreground(&shared, &app_inner);
                         }
                     });
                 }
@@ -806,14 +885,18 @@ mod win_impl {
             if self.shared.overlay_opened_main.load(Ordering::Relaxed)
                 && self.shared.overlay_main_typing.swap(false, Ordering::SeqCst)
             {
+                self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
                 if let Some(win) = app.get_webview_window("main") {
-                    set_main_overlay_styles_win(&win, true, true);
+                    if is_main_window_actually_visible(&win) {
+                        set_main_overlay_styles_win(&win, true, true);
+                    }
                 }
                 let _ = app.emit("miotune-overlay-main", "browse");
             }
         }
 
         pub fn on_main_shown_externally(&self, app: &AppHandle) {
+            self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
             self.shared
                 .was_main_open_before_overlay
                 .store(false, Ordering::SeqCst);
@@ -831,27 +914,43 @@ mod win_impl {
 
         pub fn destroy(&self) {
             MAIN_NO_ACTIVATE_GUARD.store(false, Ordering::SeqCst);
+            self.shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
             self.shared.is_visible.store(false, Ordering::SeqCst);
             self.post_msg(WM_APP_DESTROY);
         }
 
-        fn show_overlay(&self) {
-            self.shared.is_visible.store(true, Ordering::SeqCst);
-            self.post_msg(WM_APP_SHOW);
-        }
-
         fn post_msg(&self, msg: u32) {
-            let raw = self.shared.overlay_hwnd.load(Ordering::Relaxed);
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw as *mut c_void), msg, WPARAM(0), LPARAM(0));
-                }
+            post_msg_shared(&self.shared, msg);
+        }
+    }
+
+    fn post_msg_shared(shared: &SharedState, msg: u32) {
+        let raw = shared.overlay_hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw as *mut c_void), msg, WPARAM(0), LPARAM(0));
             }
         }
+    }
 
-        fn capture_external_foreground(&self, app: &AppHandle) -> isize {
-            capture_external_foreground_shared(&self.shared, app)
+    fn is_main_window_actually_visible(win: &tauri::WebviewWindow) -> bool {
+        if let Ok(h) = win.hwnd() {
+            unsafe {
+                let hwnd = HWND(h.0 as *mut c_void);
+                return IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            }
         }
+        win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+    }
+
+    fn hide_main_window_cleanly(win: &tauri::WebviewWindow) {
+        set_main_overlay_styles_win(win, false, false);
+        if let Ok(h) = win.hwnd() {
+            unsafe {
+                let _ = ShowWindow(HWND(h.0 as *mut c_void), SW_HIDE);
+            }
+        }
+        let _ = win.hide();
     }
 
     fn main_hwnd_raw(app: &AppHandle) -> isize {
@@ -958,11 +1057,20 @@ mod win_impl {
                 WM_NCACTIVATE if wparam.0 != 0 => {
                     return DefSubclassProc(hwnd, msg, WPARAM(0), lparam);
                 }
-                WM_NCLBUTTONDOWN => {
+                WM_NCLBUTTONDOWN | WM_NCLBUTTONUP_MSG => {
                     let hit = wparam.0 as u32;
                     if hit == HTCLOSE || hit == HTMINBUTTON {
                         // Bypass Windows 11 DWM modal close-button hang under WS_EX_NOACTIVATE:
-                        // trigger CloseRequested directly so MioTune hides cleanly to Tray!
+                        // drop guard immediately and trigger CloseRequested so MioTune hides cleanly to Tray!
+                        MAIN_NO_ACTIVATE_GUARD.store(false, Ordering::SeqCst);
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                }
+                WM_SYSCOMMAND_MSG => {
+                    let cmd = wparam.0 & 0xFFF0;
+                    if cmd == SC_CLOSE_CMD || cmd == SC_MINIMIZE_CMD {
+                        MAIN_NO_ACTIVATE_GUARD.store(false, Ordering::SeqCst);
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         return LRESULT(0);
                     }
@@ -982,6 +1090,7 @@ mod win_impl {
             shared.prev_foreground_hwnd.store(fg, Ordering::SeqCst);
         }
 
+        shared.overlay_session_seq.fetch_add(1, Ordering::SeqCst);
         shared
             .was_main_open_before_overlay
             .store(false, Ordering::SeqCst);
@@ -1116,6 +1225,10 @@ mod win_impl {
         fmt_time_right: IDWriteTextFormat,
         fmt_opacity_pct: IDWriteTextFormat,
         fmt_note: IDWriteTextFormat,
+        fmt_pl_header: IDWriteTextFormat,
+        fmt_pl_title: IDWriteTextFormat,
+        fmt_pl_sub: IDWriteTextFormat,
+        fmt_badge: IDWriteTextFormat,
         surface: GdiSurface,
         cover_bitmap: Option<ID2D1Bitmap>,
     }
@@ -1201,8 +1314,40 @@ mod win_impl {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             )?;
+            let fmt_pl_header = make_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                10.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let fmt_pl_title = make_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let fmt_pl_sub = make_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                10.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let fmt_badge = make_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_BOLD,
+                8.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
 
-            let (px_w, px_h) = scaled_size(dpi, false);
+            let (px_w, px_h) = scaled_size(dpi, false, 0.0);
             let surface = GdiSurface::new(px_w, px_h)?;
 
             Some(Self {
@@ -1218,6 +1363,10 @@ mod win_impl {
                 fmt_time_right,
                 fmt_opacity_pct,
                 fmt_note,
+                fmt_pl_header,
+                fmt_pl_title,
+                fmt_pl_sub,
+                fmt_badge,
                 surface,
                 cover_bitmap: None,
             })
@@ -1230,8 +1379,8 @@ mod win_impl {
             }
         }
 
-        unsafe fn ensure_surface_size(&mut self, dpi: u32, opacity_bar_open: bool) {
-            let (px_w, px_h) = scaled_size(dpi, opacity_bar_open);
+        unsafe fn ensure_surface_size(&mut self, dpi: u32, opacity_bar_open: bool, drawer_h: f32) {
+            let (px_w, px_h) = scaled_size(dpi, opacity_bar_open, drawer_h);
             if self.surface.px_w != px_w || self.surface.px_h != px_h {
                 if let Some(s) = GdiSurface::new(px_w, px_h) {
                     self.surface = s;
@@ -1355,10 +1504,27 @@ mod win_impl {
     }
 
     #[inline]
-    fn scaled_size(dpi: u32, opacity_bar_open: bool) -> (i32, i32) {
+    fn playlist_drawer_height(open: bool, count: usize) -> f32 {
+        if !open {
+            0.0
+        } else if count == 0 {
+            PL_DRAWER_HEADER_H + 36.0
+        } else {
+            PL_DRAWER_HEADER_H + (count.min(PL_MAX_VISIBLE_ROWS) as f32) * PL_ROW_H + 8.0
+        }
+    }
+
+    #[inline]
+    fn card_total_h(drawer_h: f32) -> f32 {
+        CARD_H + drawer_h
+    }
+
+    #[inline]
+    fn scaled_size(dpi: u32, opacity_bar_open: bool, drawer_h: f32) -> (i32, i32) {
         let s = (dpi.max(96) as f32) / 96.0;
         let win_w = card_total_w(opacity_bar_open) + PAD * 2.0;
-        ((win_w * s).round() as i32, (WIN_H * s).round() as i32)
+        let win_h = card_total_h(drawer_h) + PAD * 2.0;
+        ((win_w * s).round() as i32, (win_h * s).round() as i32)
     }
 
     #[inline]
@@ -1412,7 +1578,7 @@ mod win_impl {
     }
 
     fn header_btn_rect(index_from_right: usize) -> (f32, f32, f32, f32) {
-        // 0 = Close (X), 1 = Expand, 2 = Quick Search
+        // 0 = Close (X), 1 = Expand, 2 = Quick Search, 3 = Playlists Drawer
         let right_edge = PAD + CARD_W - 10.0;
         let size = 22.0;
         let gap = 4.0;
@@ -1423,10 +1589,20 @@ mod win_impl {
         (l, t, r, b)
     }
 
-    fn hit_test(dip_x: f32, dip_y: f32, opacity_bar_open: bool) -> HitZone {
+    fn hit_test(
+        dip_x: f32,
+        dip_y: f32,
+        opacity_bar_open: bool,
+        playlist_drawer_open: bool,
+        playlist_count: usize,
+        playlist_scroll: usize,
+    ) -> HitZone {
         let total_w = card_total_w(opacity_bar_open);
+        let drawer_h = playlist_drawer_height(playlist_drawer_open, playlist_count);
+        let total_h = card_total_h(drawer_h);
+
         // Outside card bounds
-        if !in_rect(dip_x, dip_y, PAD, PAD, PAD + total_w, PAD + CARD_H) {
+        if !in_rect(dip_x, dip_y, PAD, PAD, PAD + total_w, PAD + total_h) {
             return HitZone::None;
         }
         // Right-edge collapsible vertical opacity slider strip
@@ -1443,6 +1619,22 @@ mod win_impl {
             }
             return HitZone::OpacityToggleBtn;
         }
+        // Collapsible bottom playlist drawer
+        if playlist_drawer_open && dip_y >= PAD + CARD_H {
+            let list_top = PAD + CARD_H + PL_DRAWER_HEADER_H;
+            if dip_y >= list_top && playlist_count > 0 {
+                let rel_row = ((dip_y - list_top) / PL_ROW_H).floor() as isize;
+                if rel_row >= 0 && (rel_row as usize) < PL_MAX_VISIBLE_ROWS {
+                    let item_idx = playlist_scroll + (rel_row as usize);
+                    if item_idx < playlist_count
+                        && in_rect(dip_x, dip_y, PAD + 8.0, list_top, PAD + CARD_W - 8.0, PAD + total_h - 4.0)
+                    {
+                        return HitZone::PlaylistItem(item_idx);
+                    }
+                }
+            }
+            return HitZone::PlaylistDrawer;
+        }
         let (cl, ct, cr, cb) = header_btn_rect(0);
         if in_rect(dip_x, dip_y, cl, ct, cr, cb) {
             return HitZone::CloseBtn;
@@ -1454,6 +1646,10 @@ mod win_impl {
         let (sl, st, sr, sb) = header_btn_rect(2);
         if in_rect(dip_x, dip_y, sl, st, sr, sb) {
             return HitZone::SearchBtn;
+        }
+        let (pl, pt, pr, pb) = header_btn_rect(3);
+        if in_rect(dip_x, dip_y, pl, pt, pr, pb) {
+            return HitZone::PlaylistsBtn;
         }
         if dip_y <= PAD + HEADER_H {
             return HitZone::Drag;
@@ -1468,11 +1664,17 @@ mod win_impl {
         if in_circle(dip_x, dip_y, PLAY_CX, CTRL_Y, 20.0) {
             return HitZone::PlayBtn;
         }
-        if in_circle(dip_x, dip_y, PREV_CX, CTRL_Y, 17.0) {
+        if in_circle(dip_x, dip_y, PREV_CX, CTRL_Y, 16.0) {
             return HitZone::PrevBtn;
         }
-        if in_circle(dip_x, dip_y, NEXT_CX, CTRL_Y, 17.0) {
+        if in_circle(dip_x, dip_y, NEXT_CX, CTRL_Y, 16.0) {
             return HitZone::NextBtn;
+        }
+        if in_circle(dip_x, dip_y, SHUF_CX, CTRL_Y, 15.0) {
+            return HitZone::ShuffleBtn;
+        }
+        if in_circle(dip_x, dip_y, REP_CX, CTRL_Y, 15.0) {
+            return HitZone::RepeatBtn;
         }
         if in_rect(dip_x, dip_y, PAD + 10.0, VOL_Y - 12.0, MUTE_CX + 12.0, VOL_Y + 12.0) {
             return HitZone::MuteBtn;
@@ -1489,6 +1691,8 @@ mod win_impl {
         res: OverlayResources,
         dpi: u32,
         opacity_bar_open: bool,
+        playlist_drawer_open: bool,
+        playlist_scroll: usize,
         hot: HitZone,
         drag: DragMode,
         drag_start_cursor: POINT,
@@ -1504,6 +1708,18 @@ mod win_impl {
     }
 
     impl OverlayWndState {
+        fn current_playlist_count(&self) -> usize {
+            self.shared
+                .playback
+                .lock()
+                .map(|p| p.playlists.len())
+                .unwrap_or(0)
+        }
+
+        fn current_drawer_h(&self) -> f32 {
+            playlist_drawer_height(self.playlist_drawer_open, self.current_playlist_count())
+        }
+
         unsafe fn ensure_timer(&mut self, hwnd: HWND) {
             let visible = self.shared.is_visible.load(Ordering::Relaxed);
             let playing = self
@@ -1523,13 +1739,28 @@ mod win_impl {
         }
 
         unsafe fn paint(&mut self, hwnd: HWND) {
-            self.res.ensure_surface_size(self.dpi, self.opacity_bar_open);
             let snap = self
                 .shared
                 .playback
                 .lock()
                 .map(|p| p.clone())
                 .unwrap_or_default();
+
+            let max_scroll = snap.playlists.len().saturating_sub(PL_MAX_VISIBLE_ROWS);
+            if self.playlist_scroll > max_scroll {
+                self.playlist_scroll = max_scroll;
+            }
+            let drawer_h = playlist_drawer_height(self.playlist_drawer_open, snap.playlists.len());
+            let (px_w, px_h) = scaled_size(self.dpi, self.opacity_bar_open, drawer_h);
+            let size_changed = self.res.surface.px_w != px_w || self.res.surface.px_h != px_h;
+            self.res.ensure_surface_size(self.dpi, self.opacity_bar_open, drawer_h);
+            if size_changed {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, px_w, px_h, SWP_NOACTIVATE);
+                }
+            }
 
             let cur_pos = self.seek_preview_secs.unwrap_or_else(|| snap.live_position());
             self.last_drawn_sec = cur_pos.floor() as i64;
@@ -1568,7 +1799,7 @@ mod win_impl {
                 .load(Ordering::Relaxed)
                 .clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
 
-            let _ = self.draw_card(&snap, cur_pos, opacity_pct);
+            let _ = self.draw_card(&snap, cur_pos, opacity_pct, drawer_h);
 
             if self.res.rt.EndDraw(None, None).is_err() {
                 self.res.recreate_rt();
@@ -1609,9 +1840,11 @@ mod win_impl {
             snap: &PlaybackSnapshot,
             cur_pos: f64,
             opacity_pct: u8,
+            drawer_h: f32,
         ) -> windows::core::Result<()> {
             let rt = &self.res.rt;
             let total_w = card_total_w(self.opacity_bar_open);
+            let total_h = card_total_h(drawer_h);
 
             // 1. Soft layered outer drop shadow
             for (expand, dy, alpha) in [(7.0_f32, 3.0_f32, 0.08_f32), (4.0, 2.0, 0.14), (1.5, 1.0, 0.22)] {
@@ -1621,7 +1854,7 @@ mod win_impl {
                         left: PAD - expand,
                         top: PAD - expand + dy,
                         right: PAD + total_w + expand,
-                        bottom: PAD + CARD_H + expand + dy,
+                        bottom: PAD + total_h + expand + dy,
                     },
                     radiusX: CARD_R + expand * 0.5,
                     radiusY: CARD_R + expand * 0.5,
@@ -1635,7 +1868,7 @@ mod win_impl {
                     left: PAD,
                     top: PAD,
                     right: PAD + total_w,
-                    bottom: PAD + CARD_H,
+                    bottom: PAD + total_h,
                 },
                 radiusX: CARD_R,
                 radiusY: CARD_R,
@@ -1690,7 +1923,7 @@ mod win_impl {
             let header_rect = D2D_RECT_F {
                 left: PAD + 30.0,
                 top: PAD + 2.0,
-                right: PAD + CARD_W - 92.0,
+                right: PAD + CARD_W - 118.0,
                 bottom: PAD + HEADER_H - 1.0,
             };
             rt.DrawText(
@@ -1702,10 +1935,63 @@ mod win_impl {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // Header action buttons: Quick Search, Expand Full App, Close
+            // Header action buttons: Playlists, Quick Search, Expand Full App, Close
             let hover_fill = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14), None)?;
+            let active_fill = rt.CreateSolidColorBrush(&rgba(255, 0, 51, 0.24), None)?;
             let icon_muted = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.68), None)?;
             let icon_bright = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.98), None)?;
+
+            // Playlists Drawer icon (index 3)
+            let (pl_l, pl_t, pl_r, pl_b) = header_btn_rect(3);
+            let pl_hot = self.hot == HitZone::PlaylistsBtn;
+            if self.playlist_drawer_open || pl_hot {
+                let bg = if self.playlist_drawer_open { &active_fill } else { &hover_fill };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: pl_l, top: pl_t, right: pl_r, bottom: pl_b },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    bg,
+                );
+            }
+            let pl_brush = if self.playlist_drawer_open {
+                &accent_brush
+            } else if pl_hot {
+                &icon_bright
+            } else {
+                &icon_muted
+            };
+            let pcx = (pl_l + pl_r) * 0.5;
+            let pcy = (pl_t + pl_b) * 0.5;
+            // 3 compact list bars + mini play triangle
+            rt.DrawLine(
+                D2D_POINT_2F { x: pcx - 5.2, y: pcy - 3.8 },
+                D2D_POINT_2F { x: pcx + 4.8, y: pcy - 3.8 },
+                pl_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: pcx - 5.2, y: pcy },
+                D2D_POINT_2F { x: pcx + 1.8, y: pcy },
+                pl_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: pcx - 5.2, y: pcy + 3.8 },
+                D2D_POINT_2F { x: pcx + 0.5, y: pcy + 3.8 },
+                pl_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            self.fill_triangle(
+                D2D_POINT_2F { x: pcx + 2.4, y: pcy + 0.6 },
+                D2D_POINT_2F { x: pcx + 6.4, y: pcy + 3.2 },
+                D2D_POINT_2F { x: pcx + 2.4, y: pcy + 5.8 },
+                pl_brush,
+            )?;
 
             // Search icon (index 2)
             let (sl, st, sr, sb) = header_btn_rect(2);
@@ -2028,7 +2314,87 @@ mod win_impl {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // 6. Transport Controls: Prev |<   Play/Pause (||)   Next >|
+            // 6. Transport Controls: [Shuffle]  Prev |<   Play/Pause (||)   Next >|  [Repeat]
+            // Shuffle button (far left)
+            if self.hot == HitZone::ShuffleBtn {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: SHUF_CX, y: CTRL_Y },
+                        radiusX: 14.5,
+                        radiusY: 14.5,
+                    },
+                    &hover_fill,
+                );
+            }
+            let shuf_brush = if snap.shuffle_enabled {
+                &accent_brush
+            } else if self.hot == HitZone::ShuffleBtn {
+                &icon_bright
+            } else {
+                &icon_muted
+            };
+            // Bottom-left -> top-right arrow
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX - 6.0, y: CTRL_Y + 4.2 },
+                D2D_POINT_2F { x: SHUF_CX + 5.2, y: CTRL_Y - 4.2 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX + 1.8, y: CTRL_Y - 4.5 },
+                D2D_POINT_2F { x: SHUF_CX + 5.6, y: CTRL_Y - 4.4 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX + 5.6, y: CTRL_Y - 4.4 },
+                D2D_POINT_2F { x: SHUF_CX + 5.2, y: CTRL_Y - 0.8 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            // Top-left -> bottom-right arrow (split at center for crisp crossing)
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX - 6.0, y: CTRL_Y - 4.2 },
+                D2D_POINT_2F { x: SHUF_CX - 2.0, y: CTRL_Y - 1.2 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX + 1.4, y: CTRL_Y + 1.3 },
+                D2D_POINT_2F { x: SHUF_CX + 5.2, y: CTRL_Y + 4.2 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX + 1.8, y: CTRL_Y + 4.5 },
+                D2D_POINT_2F { x: SHUF_CX + 5.6, y: CTRL_Y + 4.4 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: SHUF_CX + 5.6, y: CTRL_Y + 4.4 },
+                D2D_POINT_2F { x: SHUF_CX + 5.2, y: CTRL_Y + 0.8 },
+                shuf_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            if snap.shuffle_enabled {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: SHUF_CX, y: CTRL_Y + 11.2 },
+                        radiusX: 1.9,
+                        radiusY: 1.9,
+                    },
+                    &accent_brush,
+                );
+            }
+
             if self.hot == HitZone::PrevBtn {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -2148,6 +2514,122 @@ mod win_impl {
                 },
                 next_brush,
             );
+
+            // Repeat button (far right: off -> all -> one)
+            let rep_active = snap.repeat_mode == "all" || snap.repeat_mode == "one";
+            if self.hot == HitZone::RepeatBtn {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: REP_CX, y: CTRL_Y },
+                        radiusX: 14.5,
+                        radiusY: 14.5,
+                    },
+                    &hover_fill,
+                );
+            }
+            let rep_brush = if rep_active {
+                &accent_brush
+            } else if self.hot == HitZone::RepeatBtn {
+                &icon_bright
+            } else {
+                &icon_muted
+            };
+            // Top bar + right turn
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX - 5.5, y: CTRL_Y - 4.0 },
+                D2D_POINT_2F { x: REP_CX + 5.2, y: CTRL_Y - 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX - 5.5, y: CTRL_Y - 4.0 },
+                D2D_POINT_2F { x: REP_CX - 5.5, y: CTRL_Y - 0.5 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            // Top-right arrowhead
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX + 2.6, y: CTRL_Y - 6.5 },
+                D2D_POINT_2F { x: REP_CX + 5.5, y: CTRL_Y - 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX + 2.6, y: CTRL_Y - 1.5 },
+                D2D_POINT_2F { x: REP_CX + 5.5, y: CTRL_Y - 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            // Bottom bar + right turn
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX + 5.5, y: CTRL_Y + 4.0 },
+                D2D_POINT_2F { x: REP_CX - 5.2, y: CTRL_Y + 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX + 5.5, y: CTRL_Y + 4.0 },
+                D2D_POINT_2F { x: REP_CX + 5.5, y: CTRL_Y + 0.5 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            // Bottom-left arrowhead
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX - 2.6, y: CTRL_Y + 1.5 },
+                D2D_POINT_2F { x: REP_CX - 5.5, y: CTRL_Y + 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: REP_CX - 2.6, y: CTRL_Y + 6.5 },
+                D2D_POINT_2F { x: REP_CX - 5.5, y: CTRL_Y + 4.0 },
+                rep_brush,
+                1.5,
+                &self.res.round_stroke,
+            );
+            if snap.repeat_mode == "one" {
+                let bx = REP_CX + 6.8;
+                let by = CTRL_Y - 6.2;
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: by },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &accent_brush,
+                );
+                let one_u16: Vec<u16> = "1".encode_utf16().collect();
+                rt.DrawText(
+                    &one_u16,
+                    &self.res.fmt_badge,
+                    &D2D_RECT_F {
+                        left: bx - 5.0,
+                        top: by - 5.5,
+                        right: bx + 5.0,
+                        bottom: by + 5.5,
+                    },
+                    &pure_white,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if rep_active {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: REP_CX, y: CTRL_Y + 11.2 },
+                        radiusX: 1.9,
+                        radiusY: 1.9,
+                    },
+                    &accent_brush,
+                );
+            }
 
             // 7. Volume Footer Divider + Speaker + Bar + Percent
             rt.DrawLine(
@@ -2272,7 +2754,7 @@ mod win_impl {
             if self.opacity_bar_open {
                 rt.DrawLine(
                     D2D_POINT_2F { x: OP_STRIP_L, y: PAD + 2.0 },
-                    D2D_POINT_2F { x: OP_STRIP_L, y: PAD + CARD_H - 2.0 },
+                    D2D_POINT_2F { x: OP_STRIP_L, y: PAD + total_h - 2.0 },
                     &div_brush,
                     1.0,
                     None,
@@ -2351,6 +2833,226 @@ mod win_impl {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+            }
+
+            // 9. Collapsible Bottom Playlist Drawer (expands downward cleanly)
+            if self.playlist_drawer_open {
+                let drawer_top = PAD + CARD_H;
+                rt.DrawLine(
+                    D2D_POINT_2F { x: PAD + 1.0, y: drawer_top },
+                    D2D_POINT_2F { x: PAD + CARD_W - 1.0, y: drawer_top },
+                    &div_brush,
+                    1.0,
+                    None,
+                );
+
+                let pl_head_u16: Vec<u16> = "PLAYLISTS".encode_utf16().collect();
+                rt.DrawText(
+                    &pl_head_u16,
+                    &self.res.fmt_pl_header,
+                    &D2D_RECT_F {
+                        left: SEEK_X1,
+                        top: drawer_top + 4.0,
+                        right: SEEK_X1 + 100.0,
+                        bottom: drawer_top + PL_DRAWER_HEADER_H,
+                    },
+                    &artist_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+
+                let scrollable = snap.playlists.len() > PL_MAX_VISIBLE_ROWS;
+                let hint_str = if scrollable { "Scroll · Click" } else { "Click to play" };
+                let hint_u16: Vec<u16> = hint_str.encode_utf16().collect();
+                rt.DrawText(
+                    &hint_u16,
+                    &self.res.fmt_time_right,
+                    &D2D_RECT_F {
+                        left: SEEK_X1 + 100.0,
+                        top: drawer_top + 4.0,
+                        right: SEEK_X2,
+                        bottom: drawer_top + PL_DRAWER_HEADER_H,
+                    },
+                    &artist_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+
+                let list_top = drawer_top + PL_DRAWER_HEADER_H;
+                if snap.playlists.is_empty() {
+                    let empty_u16: Vec<u16> = "No playlists yet".encode_utf16().collect();
+                    rt.DrawText(
+                        &empty_u16,
+                        &self.res.fmt_pl_sub,
+                        &D2D_RECT_F {
+                            left: SEEK_X1,
+                            top: list_top + 4.0,
+                            right: SEEK_X2,
+                            bottom: list_top + 28.0,
+                        },
+                        &artist_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                } else {
+                    let row_right = if scrollable {
+                        PAD + CARD_W - 18.0
+                    } else {
+                        PAD + CARD_W - 10.0
+                    };
+                    let row_active_bg =
+                        rt.CreateSolidColorBrush(&rgba(255, 0, 51, 0.17), None)?;
+                    let row_active_border =
+                        rt.CreateSolidColorBrush(&rgba(255, 0, 51, 0.42), None)?;
+                    let row_hover_bg =
+                        rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None)?;
+                    let badge_liked_bg =
+                        rt.CreateSolidColorBrush(&rgba(255, 0, 51, 0.22), None)?;
+                    let badge_pl_bg =
+                        rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None)?;
+
+                    let visible_rows = snap
+                        .playlists
+                        .len()
+                        .saturating_sub(self.playlist_scroll)
+                        .min(PL_MAX_VISIBLE_ROWS);
+
+                    for row_i in 0..visible_rows {
+                        let item_idx = self.playlist_scroll + row_i;
+                        let item = &snap.playlists[item_idx];
+                        let ry_top = list_top + (row_i as f32) * PL_ROW_H;
+                        let ry_bot = ry_top + PL_ROW_H - 3.0;
+                        let row_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: PAD + 10.0,
+                                top: ry_top,
+                                right: row_right,
+                                bottom: ry_bot,
+                            },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+
+                        let is_active =
+                            snap.active_playlist_id.as_deref() == Some(item.id.as_str());
+                        let is_hot = self.hot == HitZone::PlaylistItem(item_idx);
+
+                        if is_active {
+                            rt.FillRoundedRectangle(&row_rr, &row_active_bg);
+                            rt.DrawRoundedRectangle(&row_rr, &row_active_border, 1.0, None);
+                        } else if is_hot {
+                            rt.FillRoundedRectangle(&row_rr, &row_hover_bg);
+                        }
+
+                        // Mini icon square on left
+                        let icon_l = PAD + 16.0;
+                        let icon_t = ry_top + 5.5;
+                        let icon_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: icon_l,
+                                top: icon_t,
+                                right: icon_l + 20.0,
+                                bottom: icon_t + 20.0,
+                            },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        };
+                        rt.FillRoundedRectangle(
+                            &icon_rr,
+                            if item.is_liked { &badge_liked_bg } else { &badge_pl_bg },
+                        );
+                        let glyph_u16: Vec<u16> =
+                            (if item.is_liked { "♥" } else { "♫" }).encode_utf16().collect();
+                        rt.DrawText(
+                            &glyph_u16,
+                            &self.res.fmt_opacity_pct,
+                            &icon_rr.rect,
+                            if item.is_liked { &accent_brush } else { &white_brush },
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+
+                        // Playlist title + song count
+                        let name_l = icon_l + 27.0;
+                        let name_r = row_right - 22.0;
+                        let name_u16: Vec<u16> = item.name.encode_utf16().collect();
+                        rt.DrawText(
+                            &name_u16,
+                            &self.res.fmt_pl_title,
+                            &D2D_RECT_F {
+                                left: name_l,
+                                top: ry_top + 2.0,
+                                right: name_r,
+                                bottom: ry_top + 17.0,
+                            },
+                            &white_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+
+                        let sub_str = if item.track_count == 1 {
+                            "1 song".to_string()
+                        } else {
+                            format!("{} songs", item.track_count)
+                        };
+                        let sub_u16: Vec<u16> = sub_str.encode_utf16().collect();
+                        rt.DrawText(
+                            &sub_u16,
+                            &self.res.fmt_pl_sub,
+                            &D2D_RECT_F {
+                                left: name_l,
+                                top: ry_top + 16.0,
+                                right: name_r,
+                                bottom: ry_bot - 1.0,
+                            },
+                            &artist_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+
+                        // Right play indicator triangle
+                        let tri_cx = row_right - 11.0;
+                        let tri_cy = (ry_top + ry_bot) * 0.5;
+                        let tri_brush = if is_active {
+                            &accent_brush
+                        } else if is_hot {
+                            &icon_bright
+                        } else {
+                            &icon_muted
+                        };
+                        self.fill_triangle(
+                            D2D_POINT_2F { x: tri_cx - 2.8, y: tri_cy - 4.0 },
+                            D2D_POINT_2F { x: tri_cx + 3.8, y: tri_cy },
+                            D2D_POINT_2F { x: tri_cx - 2.8, y: tri_cy + 4.0 },
+                            tri_brush,
+                        )?;
+                    }
+
+                    // Slim vertical scroll thumb when list exceeds 4 rows
+                    if scrollable {
+                        let track_top = list_top + 2.0;
+                        let track_bot =
+                            list_top + (PL_MAX_VISIBLE_ROWS as f32) * PL_ROW_H - 5.0;
+                        let track_h = (track_bot - track_top).max(16.0);
+                        let ratio_vis =
+                            (PL_MAX_VISIBLE_ROWS as f32) / (snap.playlists.len() as f32);
+                        let thumb_h = (track_h * ratio_vis).clamp(18.0, track_h);
+                        let max_scroll =
+                            snap.playlists.len().saturating_sub(PL_MAX_VISIBLE_ROWS).max(1) as f32;
+                        let scroll_frac = (self.playlist_scroll as f32 / max_scroll).clamp(0.0, 1.0);
+                        let thumb_top = track_top + (track_h - thumb_h) * scroll_frac;
+                        let sb_x = PAD + CARD_W - 11.5;
+                        let sb_brush =
+                            rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.28), None)?;
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: sb_x, y: thumb_top },
+                            D2D_POINT_2F { x: sb_x, y: thumb_top + thumb_h },
+                            &sb_brush,
+                            3.0,
+                            &self.res.round_stroke,
+                        );
+                    }
+                }
             }
 
             Ok(())
@@ -2469,7 +3171,26 @@ mod win_impl {
 
         unsafe fn toggle_opacity_bar(&mut self, hwnd: HWND) {
             self.opacity_bar_open = !self.opacity_bar_open;
-            let (px_w, px_h) = scaled_size(self.dpi, self.opacity_bar_open);
+            let drawer_h = self.current_drawer_h();
+            let (px_w, px_h) = scaled_size(self.dpi, self.opacity_bar_open, drawer_h);
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, px_w, px_h, SWP_NOACTIVATE);
+            }
+            self.paint(hwnd);
+        }
+
+        unsafe fn set_playlist_drawer(&mut self, hwnd: HWND, open: bool) {
+            self.playlist_drawer_open = open;
+            if !open {
+                self.playlist_scroll = 0;
+                if matches!(self.hot, HitZone::PlaylistDrawer | HitZone::PlaylistItem(_)) {
+                    self.hot = HitZone::None;
+                }
+            }
+            let drawer_h = self.current_drawer_h();
+            let (px_w, px_h) = scaled_size(self.dpi, self.opacity_bar_open, drawer_h);
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
                 let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
@@ -2619,7 +3340,7 @@ mod win_impl {
             RegisterClassExW(&wc);
 
             let init_dpi = 96_u32;
-            let (init_w, init_h) = scaled_size(init_dpi, false);
+            let (init_w, init_h) = scaled_size(init_dpi, false, 0.0);
             let (init_x, init_y) = initial_position(&shared, init_w, init_h);
 
             let Ok(hwnd) = CreateWindowExW(
@@ -2643,7 +3364,7 @@ mod win_impl {
                 let d = GetDpiForWindow(hwnd);
                 if d >= 96 { d } else { 96 }
             };
-            let (px_w, px_h) = scaled_size(actual_dpi, false);
+            let (px_w, px_h) = scaled_size(actual_dpi, false, 0.0);
             let (pos_x, pos_y) = initial_position(&shared, px_w, px_h);
             let _ = SetWindowPos(
                 hwnd,
@@ -2666,6 +3387,8 @@ mod win_impl {
                 res,
                 dpi: actual_dpi,
                 opacity_bar_open: false,
+                playlist_drawer_open: false,
+                playlist_scroll: 0,
                 hot: HitZone::None,
                 drag: DragMode::None,
                 drag_start_cursor: POINT::default(),
@@ -2723,7 +3446,8 @@ mod win_impl {
                 if dpi >= 96 && dpi != st.dpi {
                     st.dpi = dpi;
                 }
-                let (px_w, px_h) = scaled_size(st.dpi, st.opacity_bar_open);
+                let drawer_h = st.current_drawer_h();
+                let (px_w, px_h) = scaled_size(st.dpi, st.opacity_bar_open, drawer_h);
                 let mut rc = RECT::default();
                 let (pos_x, pos_y) = if GetWindowRect(hwnd, &mut rc).is_ok() {
                     clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h)
@@ -2750,6 +3474,8 @@ mod win_impl {
                 st.drag = DragMode::None;
                 st.hot = HitZone::None;
                 st.seek_preview_secs = None;
+                st.playlist_drawer_open = false;
+                st.playlist_scroll = 0;
                 let _ = ReleaseCapture();
                 st.shared.is_visible.store(false, Ordering::SeqCst);
                 st.ensure_timer(hwnd);
@@ -2801,7 +3527,8 @@ mod win_impl {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 && new_dpi != st.dpi {
                     st.dpi = new_dpi;
-                    let (px_w, px_h) = scaled_size(new_dpi, st.opacity_bar_open);
+                    let drawer_h = st.current_drawer_h();
+                    let (px_w, px_h) = scaled_size(new_dpi, st.opacity_bar_open, drawer_h);
                     let mut rc = RECT::default();
                     if GetWindowRect(hwnd, &mut rc).is_ok() {
                         let (cx, cy) = clamp_pos_to_monitor(rc.left, rc.top, px_w, px_h);
@@ -2819,7 +3546,7 @@ mod win_impl {
                     DragMode::Seek | DragMode::Volume | DragMode::Opacity => IDC_HAND,
                     DragMode::None => match st.hot {
                         HitZone::Drag => IDC_SIZEALL,
-                        HitZone::None => IDC_ARROW,
+                        HitZone::None | HitZone::PlaylistDrawer => IDC_ARROW,
                         _ => IDC_HAND,
                     },
                 };
@@ -2832,7 +3559,15 @@ mod win_impl {
                 let scale = (st.dpi.max(96) as f32) / 96.0;
                 let dip_x = (lparam_x(lparam) as f32) / scale;
                 let dip_y = (lparam_y(lparam) as f32) / scale;
-                let zone = hit_test(dip_x, dip_y, st.opacity_bar_open);
+                let pl_count = st.current_playlist_count();
+                let zone = hit_test(
+                    dip_x,
+                    dip_y,
+                    st.opacity_bar_open,
+                    st.playlist_drawer_open,
+                    pl_count,
+                    st.playlist_scroll,
+                );
                 st.hot = zone;
 
                 match zone {
@@ -2847,6 +3582,46 @@ mod win_impl {
                             // Paint once with active red border; zero redraws during actual drag movement!
                             st.paint(hwnd);
                         }
+                    }
+                    HitZone::PlaylistsBtn => {
+                        let next_open = !st.playlist_drawer_open;
+                        st.set_playlist_drawer(hwnd, next_open);
+                    }
+                    HitZone::PlaylistItem(idx) => {
+                        let picked_id = st
+                            .shared
+                            .playback
+                            .lock()
+                            .ok()
+                            .and_then(|mut pb| {
+                                let id = pb.playlists.get(idx).map(|p| p.id.clone())?;
+                                pb.active_playlist_id = Some(id.clone());
+                                Some(id)
+                            });
+                        if let Some(id) = picked_id {
+                            let _ = st.app.emit("miotune-overlay-play-playlist", id);
+                        }
+                        // Auto-collapse playlist drawer immediately after choosing a playlist
+                        st.set_playlist_drawer(hwnd, false);
+                    }
+                    HitZone::PlaylistDrawer => {}
+                    HitZone::ShuffleBtn => {
+                        if let Ok(mut pb) = st.shared.playback.lock() {
+                            pb.shuffle_enabled = !pb.shuffle_enabled;
+                        }
+                        let _ = st.app.emit("miotune-hotkey", "toggle-shuffle");
+                        st.paint(hwnd);
+                    }
+                    HitZone::RepeatBtn => {
+                        if let Ok(mut pb) = st.shared.playback.lock() {
+                            pb.repeat_mode = match pb.repeat_mode.as_str() {
+                                "off" => "all".to_string(),
+                                "all" => "one".to_string(),
+                                _ => "off".to_string(),
+                            };
+                        }
+                        let _ = st.app.emit("miotune-hotkey", "cycle-repeat");
+                        st.paint(hwnd);
                     }
                     HitZone::OpacityToggleBtn => {
                         st.toggle_opacity_bar(hwnd);
@@ -2945,7 +3720,9 @@ mod win_impl {
                         if GetCursorPos(&mut cur).is_ok() {
                             let nx = st.drag_start_win.x + (cur.x - st.drag_start_cursor.x);
                             let ny = st.drag_start_win.y + (cur.y - st.drag_start_cursor.y);
-                            let (px_w, px_h) = scaled_size(st.dpi, st.opacity_bar_open);
+                            let drawer_h = st.current_drawer_h();
+                            let (px_w, px_h) =
+                                scaled_size(st.dpi, st.opacity_bar_open, drawer_h);
                             let (cx, cy) = clamp_pos_to_monitor(nx, ny, px_w, px_h);
                             let _ = SetWindowPos(
                                 hwnd,
@@ -2990,7 +3767,15 @@ mod win_impl {
                         let scale = (st.dpi.max(96) as f32) / 96.0;
                         let dip_x = (lparam_x(lparam) as f32) / scale;
                         let dip_y = (lparam_y(lparam) as f32) / scale;
-                        let next_hot = hit_test(dip_x, dip_y, st.opacity_bar_open);
+                        let pl_count = st.current_playlist_count();
+                        let next_hot = hit_test(
+                            dip_x,
+                            dip_y,
+                            st.opacity_bar_open,
+                            st.playlist_drawer_open,
+                            pl_count,
+                            st.playlist_scroll,
+                        );
                         if next_hot != st.hot {
                             st.hot = next_hot;
                             st.paint(hwnd);
@@ -3064,6 +3849,22 @@ mod win_impl {
             }
             WM_MOUSEWHEEL => {
                 let delta = wheel_delta(wparam);
+                if st.playlist_drawer_open
+                    && matches!(st.hot, HitZone::PlaylistDrawer | HitZone::PlaylistItem(_))
+                {
+                    let pl_count = st.current_playlist_count();
+                    let max_scroll = pl_count.saturating_sub(PL_MAX_VISIBLE_ROWS);
+                    let next_scroll = if delta > 0 {
+                        st.playlist_scroll.saturating_sub(1)
+                    } else {
+                        (st.playlist_scroll + 1).min(max_scroll)
+                    };
+                    if next_scroll != st.playlist_scroll {
+                        st.playlist_scroll = next_scroll;
+                        st.paint(hwnd);
+                    }
+                    return LRESULT(0);
+                }
                 if st.opacity_bar_open && st.hot == HitZone::OpacityBar {
                     let cur = st.shared.opacity_pct.load(Ordering::Relaxed) as i32;
                     let step = if delta > 0 { 5 } else { -5 };

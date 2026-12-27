@@ -1873,6 +1873,19 @@ body.is-android .app-shell {
   background-color: rgba(255, 0, 51, 0.32);
 }
 
+.overlay-close-btn {
+  border-color: rgba(255, 255, 255, 0.22);
+  background-color: var(--bg-elevated);
+  color: #ffffff;
+  font-weight: 700;
+  padding: 5px 10px;
+}
+
+.overlay-close-btn:hover {
+  border-color: rgba(255, 0, 51, 0.6);
+  background-color: rgba(255, 0, 51, 0.28);
+}
+
 .modal-desc {
   font-size: 12px;
   color: var(--text-secondary);

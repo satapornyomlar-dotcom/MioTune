@@ -203,6 +203,13 @@ interface OverlayConfig {
   y: number | null;
 }
 
+interface OverlayPlaylistItem {
+  id: string;
+  name: string;
+  trackCount: number;
+  isLiked: boolean;
+}
+
 interface OverlaySyncPayload {
   trackId: string | null;
   title: string;
@@ -212,6 +219,16 @@ interface OverlaySyncPayload {
   positionSecs: number;
   isPlaying: boolean;
   volume: number;
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
+  activePlaylistId: string | null;
+  playlists: OverlayPlaylistItem[];
+}
+
+interface ApkDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
 }
 
 interface ToggleLikeResult {
@@ -441,6 +458,9 @@ const overlayOpacityVal = document.getElementById(
 ) as HTMLSpanElement;
 const overlayMiniBtn = document.getElementById(
   "overlay-mini-btn"
+) as HTMLButtonElement;
+const overlayCloseBtn = document.getElementById(
+  "overlay-close-btn"
 ) as HTMLButtonElement;
 const toggleLiteUiBtn = document.getElementById("toggle-lite-ui") as HTMLButtonElement;
 const toggleCarUiBtn = document.getElementById("toggle-car-ui") as HTMLButtonElement | null;
@@ -877,6 +897,10 @@ let lastOpacityPushMs = 0;
 let isCapturingOverlayShortcut = false;
 let mainOpenedFromOverlay = false;
 let overlayTypingMode = false;
+let activePlayingPlaylistId: string | null = null;
+let androidApkDownloading = false;
+let downloadedAndroidApkPath: string | null = null;
+let downloadedAndroidApkVersion: string | null = null;
 
 function acquireOverlayTypingFocus(): void {
   if (!mainOpenedFromOverlay || overlayTypingMode || ANDROID_MODE || !isTauriEnv()) return;
@@ -908,6 +932,7 @@ function setOverlayMainUiMode(openedFromOverlay: boolean, typing: boolean): void
   overlayTypingMode = openedFromOverlay && typing;
   if (!ANDROID_MODE) {
     overlayMiniBtn.classList.toggle("hidden", !openedFromOverlay);
+    overlayCloseBtn.classList.toggle("hidden", !openedFromOverlay);
   }
 }
 
@@ -930,6 +955,30 @@ function syncOverlayState(): void {
     currentAudioLoaded && Number.isFinite(audioEl.currentTime)
       ? Math.max(0, audioEl.currentTime)
       : 0;
+  const overlayPlaylists: OverlayPlaylistItem[] = [];
+  if (likedTracks.length > 0) {
+    overlayPlaylists.push({
+      id: "__liked__",
+      name: "Liked Songs",
+      trackCount: likedTracks.length,
+      isLiked: true,
+    });
+  }
+  for (const pl of playlists) {
+    overlayPlaylists.push({
+      id: pl.id,
+      name: pl.name,
+      trackCount: pl.tracks.length,
+      isLiked: false,
+    });
+  }
+  const activePlId =
+    queueSource === "liked"
+      ? "__liked__"
+      : queueSource === "playlist"
+      ? activePlayingPlaylistId
+      : null;
+
   const payload: OverlaySyncPayload = {
     trackId: currentTrack?.id ?? null,
     title: currentTrack?.title ?? "No track playing",
@@ -939,6 +988,10 @@ function syncOverlayState(): void {
     positionSecs: pos,
     isPlaying: currentAudioLoaded && !audioEl.paused && !audioEl.ended,
     volume: sliderVolume,
+    shuffleEnabled,
+    repeatMode,
+    activePlaylistId: activePlId,
+    playlists: overlayPlaylists,
   };
   void invoke("sync_overlay_state", { payload }).catch(() => {});
 }
@@ -1412,7 +1465,7 @@ async function runUpdateCheck(manual = false): Promise<void> {
     if (info.hasUpdate) {
       pendingReleaseUpdate = info;
       pendingDesktopUpdate = null;
-      const label = ANDROID_MODE && info.apkUrl ? "Download APK" : "Download Update";
+      const label = ANDROID_MODE && info.apkUrl ? "Update App" : "Download Update";
       updateBannerText.textContent = `MioTune v${info.latestVersion} is available!`;
       updateActionBtn.textContent = label;
       updateBanner.classList.remove("hidden");
@@ -1504,10 +1557,113 @@ async function performPendingUpdate(): Promise<void> {
   }
 
   if (pendingReleaseUpdate) {
-    updateModal.classList.add("hidden");
+    const rel = pendingReleaseUpdate;
     const targetUrl =
-      (ANDROID_MODE ? pendingReleaseUpdate.apkUrl : pendingReleaseUpdate.exeUrl) ||
-      pendingReleaseUpdate.releaseUrl;
+      (ANDROID_MODE ? rel.apkUrl : rel.exeUrl) || rel.releaseUrl;
+
+    // Android In-App APK Downloader + System Installer (with automatic browser fallback)
+    if (ANDROID_MODE && rel.apkUrl && isTauriEnv()) {
+      const bridge = (
+        window as unknown as {
+          MioTuneAndroid?: {
+            installApk?: (filePath: string) => string;
+          };
+        }
+      ).MioTuneAndroid;
+
+      if (bridge && typeof bridge.installApk === "function") {
+        if (androidApkDownloading) return;
+
+        // If already downloaded for this version (e.g. returning from Unknown Sources settings), install immediately!
+        if (
+          downloadedAndroidApkPath &&
+          downloadedAndroidApkVersion === rel.latestVersion
+        ) {
+          const res = bridge.installApk(downloadedAndroidApkPath);
+          if (res === "launched") {
+            updateModalDesc.textContent =
+              "Android installer opened — tap Update to finish installing.";
+            updateModalConfirm.textContent = "Install Again";
+            return;
+          }
+          if (res === "permission_required") {
+            updateModalDesc.textContent =
+              "Enable 'Allow from this source' for MioTune in Settings, then return and tap Install APK.";
+            updateModalConfirm.textContent = "Install APK";
+            return;
+          }
+          // File missing or error -> clear cached path and fall through to fresh download / browser fallback
+          downloadedAndroidApkPath = null;
+          downloadedAndroidApkVersion = null;
+        }
+
+        androidApkDownloading = true;
+        settingsModal.classList.add("hidden");
+        updateModal.classList.remove("hidden");
+        updateActionBtn.disabled = true;
+        checkUpdateBtn.disabled = true;
+        updateModalConfirm.disabled = true;
+        updateModalLater.disabled = true;
+        updateActionBtn.textContent = "Downloading...";
+        checkUpdateBtn.textContent = "Downloading...";
+        updateModalConfirm.textContent = "Downloading...";
+        updateModalDesc.textContent = `Downloading MioTune v${rel.latestVersion} APK...`;
+        updateProgressWrap.classList.remove("hidden");
+        updateProgressFill.style.width = "0%";
+        updateProgressLabel.textContent = "Connecting to GitHub...";
+
+        try {
+          const savedPath = await invoke<string>("download_android_apk", {
+            url: rel.apkUrl,
+          });
+          downloadedAndroidApkPath = savedPath;
+          downloadedAndroidApkVersion = rel.latestVersion;
+          updateProgressFill.style.width = "100%";
+          updateProgressLabel.textContent = "Download complete — launching installer...";
+
+          const installRes = bridge.installApk(savedPath);
+          updateActionBtn.disabled = false;
+          checkUpdateBtn.disabled = false;
+          updateModalConfirm.disabled = false;
+          updateModalLater.disabled = false;
+
+          if (installRes === "launched") {
+            updateModalDesc.textContent =
+              "Android installer opened — tap Update to install over your existing app (playlists are preserved).";
+            updateModalConfirm.textContent = "Install Again";
+            updateActionBtn.textContent = "Install APK";
+            checkUpdateBtn.textContent = "Install APK";
+            return;
+          }
+          if (installRes === "permission_required") {
+            updateModalDesc.textContent =
+              "Allow 'Install unknown apps' for MioTune in Android Settings, then come back and tap Install APK.";
+            updateModalConfirm.textContent = "Install APK";
+            updateActionBtn.textContent = "Install APK";
+            checkUpdateBtn.textContent = "Install APK";
+            return;
+          }
+
+          // Unknown ROM / FileProvider failure -> gracefully fall back to browser download
+          updateModal.classList.add("hidden");
+          showToast("Opening APK download in browser...");
+        } catch {
+          updateActionBtn.disabled = false;
+          checkUpdateBtn.disabled = false;
+          updateModalConfirm.disabled = false;
+          updateModalLater.disabled = false;
+          updateActionBtn.textContent = "Update App";
+          checkUpdateBtn.textContent = "Update App";
+          updateModalConfirm.textContent = "Update App";
+          updateModal.classList.add("hidden");
+          showToast("In-app download failed — opening APK in browser...");
+        } finally {
+          androidApkDownloading = false;
+        }
+      }
+    }
+
+    updateModal.classList.add("hidden");
     if (targetUrl) {
       try {
         await openUrl(targetUrl);
@@ -1645,6 +1801,7 @@ async function handleCreatePlaylist(name: string, initialTrack: Track | null): P
       initialTrack,
     });
     playlists = res.playlists;
+    syncOverlayState();
     showToast(
       initialTrack
         ? `Created "${res.created.name}" & added song`
@@ -1686,6 +1843,7 @@ async function handleToggleTrackInPlaylist(
       track,
     });
     playlists = res.playlists;
+    syncOverlayState();
     showToast(res.added ? `Added to "${playlistName}"` : `Removed from "${playlistName}"`);
     renderPlaylistModal();
     if (activeView === "playlists" || activeView === "playlist") {
@@ -2513,6 +2671,7 @@ function renderView(): void {
           return;
         }
         const list = shuffleEnabled ? shuffleArray(pl.tracks) : pl.tracks;
+        activePlayingPlaylistId = pl.id;
         upNextQueue = list.slice(1);
         void playTrack(list[0], { resetQueue: false, queueSource: "playlist" });
       });
@@ -2568,6 +2727,7 @@ function renderView(): void {
     playAll.textContent = "Play All";
     playAll.addEventListener("click", () => {
       if (pl.tracks.length === 0) return;
+      activePlayingPlaylistId = pl.id;
       upNextQueue = pl.tracks.slice(1);
       void playTrack(pl.tracks[0], { resetQueue: false, queueSource: "playlist" });
     });
@@ -2579,6 +2739,7 @@ function renderView(): void {
     shufBtnEl.addEventListener("click", () => {
       if (pl.tracks.length === 0) return;
       const list = shuffleArray(pl.tracks);
+      activePlayingPlaylistId = pl.id;
       upNextQueue = list.slice(1);
       void playTrack(list[0], { resetQueue: false, queueSource: "playlist" });
     });
@@ -2596,6 +2757,7 @@ function renderView(): void {
       }
       try {
         playlists = await invoke<SavedPlaylist[]>("delete_playlist", { playlistId: pl.id });
+        syncOverlayState();
         showToast(`Deleted "${pl.name}"`);
         navigateTo("playlists", false);
       } catch (err) {
@@ -2628,6 +2790,7 @@ function renderView(): void {
         createTrackRow(
           t,
           () => {
+            activePlayingPlaylistId = pl.id;
             upNextQueue = pl.tracks.slice(idx + 1);
             void playTrack(t, { resetQueue: false, queueSource: "playlist" });
           },
@@ -2643,6 +2806,7 @@ function renderView(): void {
                 playlistId: pl.id,
                 trackId: t.id,
               });
+              syncOverlayState();
               showToast("Removed from playlist");
               renderView();
             } catch (err) {
@@ -2739,6 +2903,7 @@ async function refreshLiked(): Promise<void> {
   try {
     likedTracks = await invoke<Track[]>("list_liked_tracks");
     updateLikeButtonUi();
+    syncOverlayState();
     if (activeView === "liked") renderView();
   } catch {
     // Non-fatal
@@ -2749,6 +2914,7 @@ async function refreshPlaylists(): Promise<void> {
   if (!isTauriEnv()) return;
   try {
     playlists = await invoke<SavedPlaylist[]>("list_playlists");
+    syncOverlayState();
     if (activeView === "playlists" || activeView === "playlist") renderView();
   } catch {
     // Non-fatal
@@ -2771,6 +2937,7 @@ async function toggleLikeForTrack(track: Track): Promise<void> {
     const res = await invoke<ToggleLikeResult>("toggle_like_track", { track });
     likedTracks = res.tracks;
     updateLikeButtonUi();
+    syncOverlayState();
     showToast(res.liked ? "Added to Liked Songs" : "Removed from Liked Songs");
     if (activeView === "liked") renderView();
   } catch (err) {
@@ -3337,71 +3504,6 @@ function goHome(): void {
   hideSuggestions();
   viewHistory.length = 0;
   navigateTo("home", false);
-  if (!ANDROID_MODE) {
-    void listen<number>("miotune-overlay-seek", (event) => {
-      const target = Number(event.payload);
-      if (
-        currentAudioLoaded &&
-        Number.isFinite(target) &&
-        Number.isFinite(audioEl.duration) &&
-        audioEl.duration > 0
-      ) {
-        const clamped = Math.max(0, Math.min(audioEl.duration, target));
-        audioEl.currentTime = clamped;
-        seekBar.max = String(audioEl.duration);
-        seekBar.value = String(clamped);
-        updateSeekFill(clamped, audioEl.duration);
-        timeDisplay.textContent = `${formatTime(clamped)} / ${formatTime(audioEl.duration)}`;
-        syncOverlayState();
-      }
-    });
-
-    void listen<number>("miotune-overlay-volume", (event) => {
-      const vol = Number(event.payload);
-      if (Number.isFinite(vol)) {
-        applySliderVolume(vol, true, true);
-      }
-    });
-
-    void listen<number>("miotune-overlay-opacity", (event) => {
-      const pct = Number(event.payload);
-      if (Number.isFinite(pct)) {
-        overlayConfig.opacity = Math.max(25, Math.min(100, Math.round(pct)));
-        renderOverlaySettingsUi();
-      }
-    });
-
-    void listen<string>("miotune-overlay-main", (event) => {
-      if (event.payload === "closed") {
-        setOverlayMainUiMode(false, false);
-        return;
-      }
-      if (event.payload === "browse") {
-        setOverlayMainUiMode(true, false);
-        return;
-      }
-      const isSearch = event.payload === "search";
-      setOverlayMainUiMode(true, isSearch);
-      closeTrackMenu();
-      closePlaylistModal();
-      closeSettingsModal();
-      morePopover.classList.add("hidden");
-      if (isSearch) {
-        window.requestAnimationFrame(() => {
-          searchInput.focus();
-          searchInput.select();
-        });
-      }
-    });
-
-    void invoke<OverlayConfig>("get_overlay_config")
-      .then((cfg) => {
-        overlayConfig = cfg;
-        renderOverlaySettingsUi();
-      })
-      .catch(() => {});
-  }
-
   void refreshHomeFeed();
 }
 
@@ -3851,6 +3953,7 @@ async function handleLinkImportSubmit(): Promise<void> {
       likedTracks = res.likedTracks;
       updateLikeButtonUi();
     }
+    syncOverlayState();
     importOutcome = res;
     playlistLinkInput.value = "";
     const toastMsg =
@@ -3913,6 +4016,7 @@ async function handleCsvImportSubmit(): Promise<void> {
       likedTracks = res.likedTracks;
       updateLikeButtonUi();
     }
+    syncOverlayState();
     importOutcome = res;
     selectedCsvText = null;
     selectedCsvFileName = "";
@@ -4032,19 +4136,43 @@ likedShuffleAllBtn.addEventListener("click", () => {
 bitrateLowBtn.addEventListener("click", () => setBitrate("low"));
 bitrateNormalBtn.addEventListener("click", () => setBitrate("normal"));
 
-shuffleBtn.addEventListener("click", () => {
+function toggleShuffleMode(): void {
   shuffleEnabled = !shuffleEnabled;
   shuffleBtn.classList.toggle("active", shuffleEnabled);
   if (shuffleEnabled && upNextQueue.length > 1) {
     upNextQueue = smartShuffleTracks(upNextQueue);
     if (activeView === "upnext") renderView();
   }
-});
+  syncOverlayState();
+}
 
-repeatBtn.addEventListener("click", () => {
+function cycleRepeatMode(): void {
   repeatMode = repeatMode === "off" ? "all" : repeatMode === "all" ? "one" : "off";
   updateRepeatUi();
-});
+  syncOverlayState();
+}
+
+function playPlaylistFromOverlay(playlistId: string): void {
+  if (playlistId === "__liked__") {
+    if (likedTracks.length === 0) return;
+    const list = shuffleEnabled ? shuffleArray(likedTracks) : likedTracks;
+    activePlayingPlaylistId = "__liked__";
+    upNextQueue = list.slice(1);
+    void playTrack(list[0], { resetQueue: false, queueSource: "liked" });
+    syncOverlayState();
+    return;
+  }
+  const pl = playlists.find((p) => p.id === playlistId);
+  if (!pl || pl.tracks.length === 0) return;
+  const list = shuffleEnabled ? shuffleArray(pl.tracks) : pl.tracks;
+  activePlayingPlaylistId = pl.id;
+  upNextQueue = list.slice(1);
+  void playTrack(list[0], { resetQueue: false, queueSource: "playlist" });
+  syncOverlayState();
+}
+
+shuffleBtn.addEventListener("click", toggleShuffleMode);
+repeatBtn.addEventListener("click", cycleRepeatMode);
 
 playBtn.addEventListener("click", togglePlay);
 prevBtn.addEventListener("click", playPrev);
@@ -4761,6 +4889,12 @@ overlayMiniBtn.addEventListener("click", () => {
   void invoke("overlay_back_to_mini").catch(() => {});
 });
 
+overlayCloseBtn.addEventListener("click", () => {
+  if (ANDROID_MODE || !isTauriEnv()) return;
+  setOverlayMainUiMode(false, false);
+  void invoke("overlay_return_to_previous_app").catch(() => {});
+});
+
 // On-demand focus for Overlay Browse Mode:
 // Clicking any text input (Search, Playlist name, etc.) acquires focus so you can type;
 // clicking songs/tabs/sliders keeps focus on the game (and releases focus if you were typing).
@@ -4870,9 +5004,31 @@ if (isTauriEnv()) {
       case "vol-down":
         adjustVolume(-0.06);
         break;
+      case "toggle-shuffle":
+        toggleShuffleMode();
+        break;
+      case "cycle-repeat":
+        cycleRepeatMode();
+        break;
     }
   });
-  if (!ANDROID_MODE) {
+  if (ANDROID_MODE) {
+    void listen<ApkDownloadProgress>("android-apk-progress", (event) => {
+      if (!androidApkDownloading) return;
+      const p = event.payload;
+      if (p.totalBytes > 0) {
+        updateProgressFill.style.width = `${p.percent}%`;
+        updateProgressLabel.textContent = `Downloading APK... ${p.percent}% (${formatMb(p.downloadedBytes)} / ${formatMb(p.totalBytes)})`;
+      } else {
+        updateProgressLabel.textContent = `Downloading APK... ${formatMb(p.downloadedBytes)}`;
+      }
+    });
+  } else {
+    void listen<string>("miotune-overlay-play-playlist", (event) => {
+      if (typeof event.payload === "string" && event.payload.length > 0) {
+        playPlaylistFromOverlay(event.payload);
+      }
+    });
     void listen<number>("miotune-overlay-seek", (event) => {
       const target = Number(event.payload);
       if (

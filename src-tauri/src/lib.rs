@@ -7,7 +7,9 @@ use crate::core::spotify::{
     parse_csv_tracks, seed_dedup_key, ExternalTrackSeed, ImportProgressEvent, UnmatchedTrack,
 };
 use crate::core::storage::{LocalStore, SavedPlaylist};
-use crate::core::updater::{check_github_release, ReleaseUpdateInfo};
+use crate::core::updater::{
+    check_github_release, download_apk_with_progress, ReleaseUpdateInfo,
+};
 use crate::core::{
     AlbumPage, ArtistPage, BitrateQuality, CompositeProvider, ImportedPlaylist, MusicProvider,
     RadioResponse, SearchMode, SearchResponse, StreamSelection, Track,
@@ -1166,6 +1168,24 @@ async fn check_release_update() -> Result<ReleaseUpdateInfo, String> {
 }
 
 #[tauri::command]
+async fn download_android_apk(url: String, app: tauri::AppHandle) -> Result<String, String> {
+    let updates_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("miotune-cache"))
+        .join("updates");
+
+    let app_clone = app.clone();
+    let saved_path = download_apk_with_progress(&url, &updates_dir, move |progress| {
+        let _ = app_clone.emit("android-apk-progress", progress);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 async fn get_instances(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     Ok(state.provider.piped.get_instances().await)
 }
@@ -1380,7 +1400,23 @@ fn overlay_return_to_previous_app(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> bool {
-    state.overlay.return_to_previous_app(&app)
+    if state.overlay.return_to_previous_app(&app) {
+        return true;
+    }
+    #[cfg(desktop)]
+    {
+        let app_inner = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_inner.get_webview_window("main") {
+                let _ = win.set_always_on_top(false);
+                let _ = win.hide();
+            }
+            let _ = app_inner.emit("miotune-overlay-main", "closed");
+        });
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    false
 }
 
 #[tauri::command]
@@ -1770,6 +1806,7 @@ pub fn run() {
             clear_cache,
             invalidate_cached_track,
             check_release_update,
+            download_android_apk,
             get_instances,
             set_instances,
             get_overlay_config,
