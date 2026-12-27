@@ -20,7 +20,7 @@ pub const LONG_TRACK_SIZE_BYTES: u64 = 20 * 1024 * 1024;
 pub const LONG_TRACK_DURATION_SECS: i64 = 15 * 60;
 
 const INITIAL_PREBUFFER_BYTES: u64 = 256 * 1024; // 256 KB -> starts normal songs in ~0.3-0.5s
-const DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024; // 1 MB Range chunks bypass YouTube throttling
+const DOWNLOAD_CHUNK_BYTES: u64 = 512 * 1024; // 512 KB Range chunks: faster recovery on mobile/car networks while bypassing YouTube throttling
 const MAX_RANGE_SLICE_BYTES: u64 = 512 * 1024; // 512 KB per HTTP 206 response on Desktop WebView2
 const STREAM_CHUNK_BYTES: u64 = 64 * 1024; // 64 KB TCP socket write chunks for Android streaming
 
@@ -506,9 +506,10 @@ impl RollingCache {
         let bg_final = final_path;
 
         tokio::spawn(async move {
+            const RETRY_DELAYS_MS: [u64; 5] = [500, 1000, 2000, 3500, 5000];
             let mut cur_url = active.stream_url.clone();
             let mut cur_ua = active.user_agent.clone();
-            let mut refreshed_url = false;
+            let mut refresh_count: u8 = 0;
             let mut offset = first_len;
             let mut ok = true;
 
@@ -522,7 +523,7 @@ impl RollingCache {
                 let mut chunk_ok = false;
                 let mut eof = false;
 
-                for attempt in 0..4 {
+                for attempt in 0..6 {
                     if active.cancelled.load(Ordering::Acquire) {
                         ok = false;
                         break;
@@ -543,26 +544,44 @@ impl RollingCache {
                             chunk_ok = true;
                             break;
                         }
-                        Ok(r) if matches!(r.status().as_u16(), 403 | 410) && !refreshed_url => {
-                            refreshed_url = true;
+                        Ok(r) if matches!(r.status().as_u16(), 403 | 410) && refresh_count < 2 => {
+                            refresh_count += 1;
                             if let Some(provider) = &cache_ref.provider {
                                 if let Ok(sel) = provider
                                     .get_audio_stream(&bg_video_id, quality)
                                     .await
                                 {
-                                    cur_url = sel.stream.url;
-                                    cur_ua = sel.stream.user_agent;
-                                    continue;
+                                    let new_mime = sel
+                                        .stream
+                                        .mime_type
+                                        .split(';')
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim();
+                                    let mime_matches = new_mime.is_empty()
+                                        || new_mime.eq_ignore_ascii_case(&active.mime_type);
+                                    let size_matches = sel
+                                        .stream
+                                        .content_length
+                                        .map(|len| len == total_size)
+                                        .unwrap_or(true);
+                                    if mime_matches && size_matches {
+                                        cur_url = sel.stream.url;
+                                        cur_ua = sel.stream.user_agent;
+                                        continue;
+                                    }
+                                    // Refreshed stream uses a different format/size; abort cleanly so frontend restarts from byte 0
+                                    break;
                                 }
                             }
-                            if attempt < 3 {
-                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
                             continue;
                         }
                         _ => {
-                            if attempt < 3 {
-                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
                             continue;
                         }
@@ -590,8 +609,8 @@ impl RollingCache {
                             break;
                         }
                         _ => {
-                            if attempt < 3 {
-                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
                         }
                     }
@@ -930,13 +949,19 @@ impl RollingCache {
             return read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end);
         };
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let wait_start = Instant::now();
+        let mut last_progress = wait_start;
+        let mut last_written = active.written_bytes.load(Ordering::Acquire);
         loop {
             if active.cancelled.load(Ordering::Acquire) {
                 return None;
             }
             let notified = active.notify.notified();
             let written = active.written_bytes.load(Ordering::Acquire);
+            if written > last_written {
+                last_written = written;
+                last_progress = Instant::now();
+            }
 
             if written > cursor {
                 let avail_end = chunk_end.min(written - 1);
@@ -956,7 +981,9 @@ impl RollingCache {
                 return None;
             }
 
-            if Instant::now() >= deadline {
+            if last_progress.elapsed() >= Duration::from_secs(20)
+                || wait_start.elapsed() >= Duration::from_secs(45)
+            {
                 return None;
             }
 
