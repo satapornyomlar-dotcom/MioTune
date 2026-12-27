@@ -190,6 +190,7 @@ interface PlayOptions {
   resetQueue?: boolean;
   fromAutoplay?: boolean;
   queueSource?: QueueSource;
+  resumeAtSec?: number | null;
 }
 
 interface AudioFxState {
@@ -444,6 +445,8 @@ let isSeeking = false;
 let playRequestSeq = 0;
 let consecutiveErrors = 0;
 let recoveredTrackId: string | null = null;
+let recoveryAttempts = 0;
+let recoveryTimer: number | null = null;
 let pendingResumeSec: number | null = null;
 let pendingResumeReqSeq = 0;
 let lastResumeSavedMs = 0;
@@ -2722,7 +2725,12 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
   // Persist resume timestamp of previous long track before switching
   maybeSaveResumePosition(true);
 
-  const { resetQueue = false, fromAutoplay = false, queueSource: nextSource } = options;
+  const {
+    resetQueue = false,
+    fromAutoplay = false,
+    queueSource: nextSource,
+    resumeAtSec = null,
+  } = options;
 
   if (nextSource) {
     queueSource = nextSource;
@@ -2748,6 +2756,15 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     if (playedHistory.length > 50) playedHistory.shift();
   }
   rememberPlayedId(track.id);
+
+  if (recoveryTimer !== null) {
+    window.clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  }
+  if (recoveredTrackId !== track.id) {
+    recoveredTrackId = null;
+    recoveryAttempts = 0;
+  }
 
   const reqSeq = ++playRequestSeq;
   currentAudioLoaded = false;
@@ -2835,10 +2852,12 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     }
     streamBadge.classList.toggle("cached", cached || onDemand);
 
-    // Check Auto-Resume position for long tracks (> 15 min) or podcasts
+    // Check Auto-Resume position (explicit stall-recovery position, or saved position for long tracks/podcasts)
     const resumeTime =
-      selection.track.durationSecs >= LONG_RESUME_MIN_SECS ||
-      selection.track.mediaType === "podcast"
+      resumeAtSec !== null && resumeAtSec > 3
+        ? resumeAtSec
+        : selection.track.durationSecs >= LONG_RESUME_MIN_SECS ||
+          selection.track.mediaType === "podcast"
         ? getSavedResumeTime(selection.track.id, selection.track.durationSecs)
         : null;
     if (resumeTime !== null) {
@@ -2859,7 +2878,6 @@ async function playTrack(track: Track, options: PlayOptions = {}): Promise<void>
     }
     await audioEl.play();
     resumeAudioCtxIfNeeded();
-    recoveredTrackId = null;
     setPlayIcon(true);
     hideStatus();
     if (activeView === "upnext") renderView();
@@ -3047,7 +3065,9 @@ async function populateUpNextAndPrefetch(track: Track): Promise<void> {
 function togglePlay(): void {
   resumeAudioCtxIfNeeded();
   if (!currentAudioLoaded && currentTrack) {
-    // Resume last session track on first Play click!
+    // Resume last session track or retry failed track on Play click!
+    recoveredTrackId = null;
+    recoveryAttempts = 0;
     void playTrack(currentTrack, { resetQueue: upNextQueue.length === 0 });
     return;
   }
@@ -3522,6 +3542,10 @@ audioEl.addEventListener("play", () => {
   }
   syncOverlayState();
 });
+audioEl.addEventListener("playing", () => {
+  recoveredTrackId = null;
+  recoveryAttempts = 0;
+});
 audioEl.addEventListener("pause", () => {
   setPlayIcon(false);
   maybeSaveResumePosition(true);
@@ -3537,19 +3561,47 @@ audioEl.addEventListener("error", () => {
   if (!currentAudioLoaded || !currentTrack || !isTauriEnv() || !activeSrc) return;
   // Ignore stale error events belonging to a previous track switch
   if (!activeSrc.includes(`r=${playRequestSeq}`)) return;
+  const errCode = audioEl.error?.code ?? 0;
+  // Ignore user/switch-triggered MEDIA_ERR_ABORTED (code 1)
+  if (errCode === 1) return;
+
   const failedTrack = currentTrack;
-  if (recoveredTrackId === failedTrack.id) return;
+  const maxRetries = 2;
+  if (recoveredTrackId === failedTrack.id && recoveryAttempts >= maxRetries) {
+    currentAudioLoaded = false;
+    setPlayIcon(false);
+    showToast(`Stream failed (code ${errCode || "?"}) — tap Play to retry`);
+    return;
+  }
+
   recoveredTrackId = failedTrack.id;
-  showToast("Stream stalled — retrying automatically...");
+  recoveryAttempts += 1;
+  const attemptNum = recoveryAttempts;
+  const resumePos = Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 3 ? audioEl.currentTime : null;
+  const delayMs = attemptNum === 1 ? 1200 : 2500;
+  showToast(`Stream stalled — retrying (${attemptNum}/${maxRetries})...`);
+
+  if (recoveryTimer !== null) {
+    window.clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  }
+
   void invoke("invalidate_cached_track", {
     videoId: failedTrack.id,
     quality: activeEffectiveQuality,
   })
     .catch(() => {})
     .finally(() => {
-      if (currentTrack && currentTrack.id === failedTrack.id) {
-        void playTrack(failedTrack, { resetQueue: false, queueSource });
-      }
+      recoveryTimer = window.setTimeout(() => {
+        recoveryTimer = null;
+        if (currentTrack && currentTrack.id === failedTrack.id) {
+          void playTrack(failedTrack, {
+            resetQueue: false,
+            queueSource,
+            resumeAtSec: resumePos,
+          });
+        }
+      }, delayMs);
     });
 });
 
