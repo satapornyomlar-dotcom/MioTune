@@ -454,7 +454,7 @@ jobs:
               print("WARNING: MainActivity.kt not found at:", main_act)
           PY
 
-      - name: Build Android APKs (Universal + ABI Splits: arm64 & armv7)
+      - name: Build Android APKs (Universal, arm64 & armv7)
         if: steps.check_ver.outputs.skip != 'true'
         shell: bash
         run: |
