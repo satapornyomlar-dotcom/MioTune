@@ -146,6 +146,39 @@ interface TogglePlaylistTrackResult {
   playlists: SavedPlaylist[];
 }
 
+interface UnmatchedTrack {
+  title: string;
+  artist: string;
+}
+
+interface ImportProgressEvent {
+  phase: "fetching" | "matching" | "rate_limited" | "saving" | "done" | string;
+  playlistName: string;
+  processed: number;
+  total: number;
+  matched: number;
+  skipped: number;
+  failed: number;
+  currentTrack: string;
+  detail: string;
+}
+
+interface PlaylistImportResult {
+  target: "playlist" | "liked";
+  source: "spotify_link" | "youtube_link" | "csv";
+  playlist: SavedPlaylist | null;
+  playlists: SavedPlaylist[];
+  likedTracks: Track[] | null;
+  totalRequested: number;
+  matchedCount: number;
+  skippedCount: number;
+  unmatched: UnmatchedTrack[];
+  mayBeTruncated: boolean;
+  cancelled: boolean;
+  rateLimited: boolean;
+  notice: string | null;
+}
+
 interface CacheStats {
   fileCount: number;
   totalBytes: number;
@@ -302,6 +335,26 @@ const likedShuffleAllBtn = document.getElementById("liked-shuffle-all") as HTMLB
 const playlistCreateBar = document.getElementById("playlist-create-bar") as HTMLFormElement;
 const playlistNameInput = document.getElementById("playlist-name-input") as HTMLInputElement;
 
+const playlistsHeaderActions = document.getElementById("playlists-header-actions") as HTMLDivElement;
+const playlistLinkToggleBtn = document.getElementById("playlist-link-toggle-btn") as HTMLButtonElement;
+const playlistCsvToggleBtn = document.getElementById("playlist-csv-toggle-btn") as HTMLButtonElement;
+const playlistImportFeedback = document.getElementById("playlist-import-feedback") as HTMLDivElement;
+
+const playlistLinkPanel = document.getElementById("playlist-link-panel") as HTMLFormElement;
+const playlistLinkClose = document.getElementById("playlist-link-close") as HTMLButtonElement;
+const playlistLinkInput = document.getElementById("playlist-link-input") as HTMLInputElement;
+const playlistLinkTarget = document.getElementById("playlist-link-target") as HTMLSelectElement;
+const playlistLinkSubmit = document.getElementById("playlist-link-submit") as HTMLButtonElement;
+
+const playlistCsvPanel = document.getElementById("playlist-csv-panel") as HTMLFormElement;
+const playlistCsvClose = document.getElementById("playlist-csv-close") as HTMLButtonElement;
+const playlistCsvFile = document.getElementById("playlist-csv-file") as HTMLInputElement;
+const playlistCsvPickBtn = document.getElementById("playlist-csv-pick-btn") as HTMLButtonElement;
+const playlistCsvFilename = document.getElementById("playlist-csv-filename") as HTMLSpanElement;
+const playlistCsvTarget = document.getElementById("playlist-csv-target") as HTMLSelectElement;
+const playlistCsvName = document.getElementById("playlist-csv-name") as HTMLInputElement;
+const playlistCsvSubmit = document.getElementById("playlist-csv-submit") as HTMLButtonElement;
+
 const bitrateLowBtn = document.getElementById("bitrate-low") as HTMLButtonElement;
 const bitrateNormalBtn = document.getElementById("bitrate-normal") as HTMLButtonElement;
 
@@ -440,6 +493,15 @@ let activeRadioChipParams: string | null = null;
 let radioSeedVideoId: string | null = null;
 
 let playlists: SavedPlaylist[] = [];
+let activeImportPanel: "none" | "link" | "csv" = "none";
+let importActive = false;
+let importCancelling = false;
+let importProgress: ImportProgressEvent | null = null;
+let importOutcome: PlaylistImportResult | null = null;
+let importError: { message: string; suggestCsv: boolean } | null = null;
+let importUnmatchedExpanded = false;
+let selectedCsvText: string | null = null;
+let selectedCsvFileName = "";
 let playedHistory: Track[] = [];
 let currentTrack: Track | null = null;
 let currentAudioLoaded = false;
@@ -834,7 +896,8 @@ function isTextInputElement(el: HTMLElement | null): boolean {
       type !== "radio" &&
       type !== "button" &&
       type !== "submit" &&
-      type !== "reset"
+      type !== "reset" &&
+      type !== "file"
     );
   }
   return false;
@@ -1899,6 +1962,8 @@ function renderView(): void {
 
   likedToolbar.classList.toggle("hidden", activeView !== "liked" || likedTracks.length === 0);
   playlistCreateBar.classList.toggle("hidden", activeView !== "playlists");
+  playlistsHeaderActions.classList.toggle("hidden", activeView !== "playlists");
+  renderImportPanelsAndFeedback();
   renderRadioChips();
 
   mainViewEl.innerHTML = "";
@@ -3439,6 +3504,518 @@ playlistCreateBar.addEventListener("submit", (e) => {
   void handleCreatePlaylist(name, null);
 });
 
+function setImportPanel(panel: "none" | "link" | "csv"): void {
+  activeImportPanel = activeImportPanel === panel ? "none" : panel;
+  renderImportPanelsAndFeedback();
+  if (activeImportPanel === "link") {
+    window.requestAnimationFrame(() => playlistLinkInput.focus());
+  }
+}
+
+function openCsvPanelDirectly(): void {
+  activeImportPanel = "csv";
+  if (activeView !== "playlists") {
+    navigateTo("playlists");
+  } else {
+    renderImportPanelsAndFeedback();
+  }
+}
+
+function derivePlaylistNameFromFile(fileName: string): string {
+  const withoutExt = fileName.replace(/\.[^.]+$/, "");
+  const spaced = withoutExt.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return spaced || "Imported Playlist";
+}
+
+function updateCsvFormUi(): void {
+  const isLiked = playlistCsvTarget.value === "liked";
+  playlistCsvName.classList.toggle("hidden", isLiked);
+  playlistCsvFilename.textContent = selectedCsvFileName || "No file selected";
+  playlistCsvFilename.classList.toggle("has-file", Boolean(selectedCsvFileName));
+  playlistCsvSubmit.disabled = importActive || !selectedCsvText;
+  playlistLinkSubmit.disabled = importActive;
+  playlistLinkToggleBtn.disabled = importActive;
+  playlistCsvToggleBtn.disabled = importActive;
+}
+
+function renderImportPanelsAndFeedback(): void {
+  const onPlaylists = activeView === "playlists";
+  playlistLinkPanel.classList.toggle("hidden", !onPlaylists || activeImportPanel !== "link" || importActive);
+  playlistCsvPanel.classList.toggle("hidden", !onPlaylists || activeImportPanel !== "csv" || importActive);
+  updateCsvFormUi();
+
+  const shouldShowFeedback =
+    importActive || (onPlaylists && (importOutcome !== null || importError !== null));
+  playlistImportFeedback.classList.toggle("hidden", !shouldShowFeedback);
+  if (!shouldShowFeedback) {
+    playlistImportFeedback.innerHTML = "";
+    return;
+  }
+
+  playlistImportFeedback.className = "import-feedback";
+  playlistImportFeedback.innerHTML = "";
+
+  // 1. Live Progress Banner
+  if (importActive) {
+    const p = importProgress;
+    const isRateLimited = p?.phase === "rate_limited";
+    playlistImportFeedback.classList.add(isRateLimited ? "state-ratelimit" : "state-progress");
+
+    const head = document.createElement("div");
+    head.className = "import-fb-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "import-fb-title-wrap";
+    const dot = document.createElement("span");
+    dot.className = isRateLimited ? "import-dot warn" : "import-dot";
+    const titleEl = document.createElement("span");
+    titleEl.className = "import-fb-title";
+    if (!p || p.phase === "fetching") {
+      titleEl.textContent = p?.detail || "Fetching playlist tracks...";
+    } else if (p.phase === "saving") {
+      titleEl.textContent = `Saving "${p.playlistName}"...`;
+    } else {
+      titleEl.textContent = `Importing "${p.playlistName}" (${p.processed} / ${p.total})`;
+    }
+    titleWrap.appendChild(dot);
+    titleWrap.appendChild(titleEl);
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "pill-btn outline";
+    cancelBtn.textContent = importCancelling ? "Cancelling..." : "Cancel";
+    cancelBtn.disabled = importCancelling;
+    cancelBtn.addEventListener("click", () => void handleCancelImport());
+
+    head.appendChild(titleWrap);
+    head.appendChild(cancelBtn);
+    playlistImportFeedback.appendChild(head);
+
+    if (p && p.total > 0) {
+      const pct = Math.min(100, Math.round((p.processed / p.total) * 100));
+      const trackBar = document.createElement("div");
+      trackBar.className = "import-progress-track";
+      const fill = document.createElement("div");
+      fill.className = isRateLimited ? "import-progress-fill warn" : "import-progress-fill";
+      fill.style.width = `${pct}%`;
+      trackBar.appendChild(fill);
+      playlistImportFeedback.appendChild(trackBar);
+
+      const sub = document.createElement("div");
+      sub.className = "import-fb-sub";
+      const stats: string[] = [`${p.matched} matched`];
+      if (p.skipped > 0) stats.push(`${p.skipped} skipped`);
+      if (p.failed > 0) stats.push(`${p.failed} not found`);
+      const tail = isRateLimited
+        ? p.detail
+        : p.currentTrack
+        ? `Matching: ${p.currentTrack}`
+        : p.detail;
+      sub.textContent = `${stats.join(" · ")} — ${tail}`;
+      playlistImportFeedback.appendChild(sub);
+    } else {
+      const sub = document.createElement("div");
+      sub.className = "import-fb-sub";
+      sub.textContent = "You can keep playing music while MioTune imports in the background.";
+      playlistImportFeedback.appendChild(sub);
+    }
+    return;
+  }
+
+  // 2. Error Banner
+  if (importError) {
+    playlistImportFeedback.classList.add("state-error");
+
+    const head = document.createElement("div");
+    head.className = "import-fb-head";
+    const titleEl = document.createElement("span");
+    titleEl.className = "import-fb-title";
+    titleEl.textContent = "Could not import playlist";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn-icon import-close-btn";
+    closeBtn.textContent = "✕";
+    closeBtn.setAttribute("aria-label", "Dismiss error");
+    closeBtn.addEventListener("click", () => {
+      importError = null;
+      renderImportPanelsAndFeedback();
+    });
+    head.appendChild(titleEl);
+    head.appendChild(closeBtn);
+    playlistImportFeedback.appendChild(head);
+
+    const sub = document.createElement("div");
+    sub.className = "import-fb-sub";
+    sub.textContent = importError.message;
+    playlistImportFeedback.appendChild(sub);
+
+    if (importError.suggestCsv) {
+      const actions = document.createElement("div");
+      actions.className = "import-fb-actions";
+      const csvBtn = document.createElement("button");
+      csvBtn.type = "button";
+      csvBtn.className = "pill-btn outline";
+      csvBtn.textContent = "Import CSV Instead";
+      csvBtn.addEventListener("click", () => {
+        importError = null;
+        openCsvPanelDirectly();
+      });
+      actions.appendChild(csvBtn);
+      playlistImportFeedback.appendChild(actions);
+    }
+    return;
+  }
+
+  // 3. Completion Summary Banner
+  if (importOutcome) {
+    const res = importOutcome;
+    const hasWarn =
+      res.rateLimited || res.cancelled || res.mayBeTruncated || res.unmatched.length > 0;
+    playlistImportFeedback.classList.add(hasWarn ? "state-warning" : "state-success");
+
+    const head = document.createElement("div");
+    head.className = "import-fb-head";
+    const titleEl = document.createElement("span");
+    titleEl.className = "import-fb-title";
+
+    const destLabel =
+      res.target === "liked"
+        ? "Liked Songs"
+        : res.playlist?.name
+        ? `"${res.playlist.name}"`
+        : "Playlist";
+
+    if (res.rateLimited) {
+      titleEl.textContent = `Import paused (rate limited) — saved ${res.matchedCount} track(s) to ${destLabel}`;
+    } else if (res.cancelled) {
+      titleEl.textContent = `Import cancelled — saved ${res.matchedCount} track(s) to ${destLabel}`;
+    } else if (res.matchedCount === 0 && res.skippedCount > 0 && res.unmatched.length === 0) {
+      titleEl.textContent = `${destLabel} is already up to date (${res.skippedCount} duplicate track${res.skippedCount === 1 ? "" : "s"} skipped)`;
+    } else {
+      const parts: string[] = [`${res.matchedCount} added`];
+      if (res.skippedCount > 0) parts.push(`${res.skippedCount} skipped`);
+      if (res.unmatched.length > 0) parts.push(`${res.unmatched.length} not found`);
+      titleEl.textContent = `Imported to ${destLabel} — ${parts.join(", ")}`;
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn-icon import-close-btn";
+    closeBtn.textContent = "✕";
+    closeBtn.setAttribute("aria-label", "Dismiss summary");
+    closeBtn.addEventListener("click", () => {
+      importOutcome = null;
+      importUnmatchedExpanded = false;
+      renderImportPanelsAndFeedback();
+    });
+    head.appendChild(titleEl);
+    head.appendChild(closeBtn);
+    playlistImportFeedback.appendChild(head);
+
+    if (res.notice) {
+      const noticeEl = document.createElement("div");
+      noticeEl.className = "import-fb-sub";
+      noticeEl.textContent = res.notice;
+      playlistImportFeedback.appendChild(noticeEl);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "import-fb-actions";
+
+    if (res.target === "liked") {
+      const openLikedBtn = document.createElement("button");
+      openLikedBtn.type = "button";
+      openLikedBtn.className = "pill-btn active";
+      openLikedBtn.textContent = "Open Liked Songs";
+      openLikedBtn.addEventListener("click", () => navigateTo("liked"));
+      actions.appendChild(openLikedBtn);
+    } else if (res.playlist) {
+      const plId = res.playlist.id;
+      const openPlBtn = document.createElement("button");
+      openPlBtn.type = "button";
+      openPlBtn.className = "pill-btn active";
+      openPlBtn.textContent = "Open Playlist";
+      openPlBtn.addEventListener("click", () => {
+        activePlaylistId = plId;
+        navigateTo("playlist");
+      });
+      actions.appendChild(openPlBtn);
+    }
+
+    if (res.mayBeTruncated) {
+      const csvBtn = document.createElement("button");
+      csvBtn.type = "button";
+      csvBtn.className = "pill-btn outline";
+      csvBtn.textContent = "Import CSV for 100+ Tracks";
+      csvBtn.addEventListener("click", () => openCsvPanelDirectly());
+      actions.appendChild(csvBtn);
+    }
+
+    if (res.unmatched.length > 0) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "pill-btn outline";
+      toggleBtn.textContent = importUnmatchedExpanded
+        ? "Hide Unmatched Tracks"
+        : `Show ${res.unmatched.length} Unmatched`;
+      toggleBtn.addEventListener("click", () => {
+        importUnmatchedExpanded = !importUnmatchedExpanded;
+        renderImportPanelsAndFeedback();
+      });
+      actions.appendChild(toggleBtn);
+    }
+
+    if (actions.childElementCount > 0) {
+      playlistImportFeedback.appendChild(actions);
+    }
+
+    if (importUnmatchedExpanded && res.unmatched.length > 0) {
+      const list = document.createElement("div");
+      list.className = "import-unmatched-list";
+      for (const item of res.unmatched) {
+        const row = document.createElement("div");
+        row.className = "import-unmatched-item";
+
+        const label = document.createElement("span");
+        label.className = "import-unmatched-label";
+        const queryText = item.artist ? `${item.title} ${item.artist}` : item.title;
+        label.textContent = item.artist ? `${item.title} — ${item.artist}` : item.title;
+        label.title = label.textContent;
+
+        const searchBtn = document.createElement("button");
+        searchBtn.type = "button";
+        searchBtn.className = "pill-btn outline import-search-mini";
+        searchBtn.textContent = "Search";
+        searchBtn.addEventListener("click", () => {
+          activeSearchMode = "songs";
+          syncSearchModeUi();
+          searchInput.value = queryText;
+          void handleSearch(queryText);
+        });
+
+        row.appendChild(label);
+        row.appendChild(searchBtn);
+        list.appendChild(row);
+      }
+      playlistImportFeedback.appendChild(list);
+    }
+  }
+}
+
+async function handleCancelImport(): Promise<void> {
+  if (!importActive || importCancelling || !isTauriEnv()) return;
+  importCancelling = true;
+  renderImportPanelsAndFeedback();
+  try {
+    await invoke<boolean>("cancel_playlist_import");
+  } catch {
+    // ignore
+  }
+}
+
+async function handleLinkImportSubmit(): Promise<void> {
+  const raw = playlistLinkInput.value.trim();
+  if (!raw) {
+    showToast("Paste a Spotify or YouTube playlist link first");
+    return;
+  }
+  if (!isTauriEnv()) {
+    showStatus("UI Preview Mode: Run the Tauri app to import playlists.");
+    return;
+  }
+  if (importActive) {
+    showToast("An import is already running");
+    return;
+  }
+
+  const target = playlistLinkTarget.value === "liked" ? "liked" : "playlist";
+  const isSpotify = raw.toLowerCase().includes("spotify");
+
+  importActive = true;
+  importCancelling = false;
+  importProgress = null;
+  importOutcome = null;
+  importError = null;
+  importUnmatchedExpanded = false;
+  activeImportPanel = "none";
+  releaseOverlayTypingFocus();
+  renderImportPanelsAndFeedback();
+
+  try {
+    const res = await invoke<PlaylistImportResult>("import_external_link", {
+      urlOrId: raw,
+      target,
+    });
+    playlists = res.playlists;
+    if (res.likedTracks) {
+      likedTracks = res.likedTracks;
+      updateLikeButtonUi();
+    }
+    importOutcome = res;
+    playlistLinkInput.value = "";
+    const toastMsg =
+      res.target === "liked"
+        ? `Added ${res.matchedCount} track(s) to Liked Songs`
+        : res.playlist
+        ? `Saved "${res.playlist.name}" (${res.matchedCount} added)`
+        : "Import finished";
+    showToast(toastMsg);
+  } catch (err) {
+    importError = {
+      message: String(err),
+      suggestCsv: isSpotify,
+    };
+  } finally {
+    importActive = false;
+    importCancelling = false;
+    importProgress = null;
+    renderView();
+  }
+}
+
+async function handleCsvImportSubmit(): Promise<void> {
+  if (!selectedCsvText) {
+    showToast("Choose a .csv file first");
+    return;
+  }
+  if (!isTauriEnv()) {
+    showStatus("UI Preview Mode: Run the Tauri app to import CSV playlists.");
+    return;
+  }
+  if (importActive) {
+    showToast("An import is already running");
+    return;
+  }
+
+  const target = playlistCsvTarget.value === "liked" ? "liked" : "playlist";
+  const playlistName =
+    playlistCsvName.value.trim() || derivePlaylistNameFromFile(selectedCsvFileName);
+  const csvContent = selectedCsvText;
+
+  importActive = true;
+  importCancelling = false;
+  importProgress = null;
+  importOutcome = null;
+  importError = null;
+  importUnmatchedExpanded = false;
+  activeImportPanel = "none";
+  releaseOverlayTypingFocus();
+  renderImportPanelsAndFeedback();
+
+  try {
+    const res = await invoke<PlaylistImportResult>("import_csv_tracks", {
+      csvContent,
+      playlistName,
+      target,
+    });
+    playlists = res.playlists;
+    if (res.likedTracks) {
+      likedTracks = res.likedTracks;
+      updateLikeButtonUi();
+    }
+    importOutcome = res;
+    selectedCsvText = null;
+    selectedCsvFileName = "";
+    playlistCsvFile.value = "";
+    playlistCsvName.value = "";
+    const toastMsg =
+      res.target === "liked"
+        ? `Added ${res.matchedCount} track(s) to Liked Songs`
+        : res.playlist
+        ? `Saved "${res.playlist.name}" (${res.matchedCount} added)`
+        : "CSV import finished";
+    showToast(toastMsg);
+  } catch (err) {
+    importError = {
+      message: String(err),
+      suggestCsv: false,
+    };
+  } finally {
+    importActive = false;
+    importCancelling = false;
+    importProgress = null;
+    renderView();
+  }
+}
+
+playlistLinkToggleBtn.addEventListener("click", () => setImportPanel("link"));
+playlistCsvToggleBtn.addEventListener("click", () => setImportPanel("csv"));
+playlistLinkClose.addEventListener("click", () => {
+  activeImportPanel = "none";
+  renderImportPanelsAndFeedback();
+});
+playlistCsvClose.addEventListener("click", () => {
+  activeImportPanel = "none";
+  renderImportPanelsAndFeedback();
+});
+
+playlistLinkPanel.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void handleLinkImportSubmit();
+});
+
+playlistCsvPickBtn.addEventListener("click", () => {
+  playlistCsvFile.click();
+});
+
+playlistCsvTarget.addEventListener("change", () => {
+  updateCsvFormUi();
+});
+
+function loadCsvFile(file: File): void {
+  if (file.size > 15 * 1024 * 1024) {
+    showToast("CSV file is too large (max 15 MB)");
+    playlistCsvFile.value = "";
+    return;
+  }
+  selectedCsvFileName = file.name;
+  if (!playlistCsvName.value.trim()) {
+    playlistCsvName.value = derivePlaylistNameFromFile(file.name);
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    selectedCsvText = typeof reader.result === "string" ? reader.result : null;
+    if (!selectedCsvText || !selectedCsvText.trim()) {
+      selectedCsvText = null;
+      showToast("Selected CSV file is empty");
+    }
+    updateCsvFormUi();
+  };
+  reader.onerror = () => {
+    selectedCsvText = null;
+    selectedCsvFileName = "";
+    showToast("Failed to read CSV file");
+    updateCsvFormUi();
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+playlistCsvFile.addEventListener("change", () => {
+  const file = playlistCsvFile.files?.[0];
+  if (file) loadCsvFile(file);
+});
+
+playlistCsvPanel.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  playlistCsvPanel.classList.add("drag-over");
+});
+
+playlistCsvPanel.addEventListener("dragleave", () => {
+  playlistCsvPanel.classList.remove("drag-over");
+});
+
+playlistCsvPanel.addEventListener("drop", (e) => {
+  e.preventDefault();
+  playlistCsvPanel.classList.remove("drag-over");
+  const file = e.dataTransfer?.files?.[0];
+  if (file) loadCsvFile(file);
+});
+
+playlistCsvPanel.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void handleCsvImportSubmit();
+});
+
 likedPlayAllBtn.addEventListener("click", () => {
   if (likedTracks.length === 0) return;
   upNextQueue = likedTracks.slice(1);
@@ -3941,11 +4518,17 @@ window.addEventListener("keydown", (e) => {
 
   const target = e.target as HTMLElement | null;
   const tag = target?.tagName || "";
-  const isTyping = tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable;
+  const isTyping =
+    tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
 
   if (e.key === "Escape") {
     if (!suggestionsListEl.classList.contains("hidden")) {
       hideSuggestions();
+      return;
+    }
+    if (activeImportPanel !== "none") {
+      activeImportPanel = "none";
+      renderImportPanelsAndFeedback();
       return;
     }
     const hadOverlayPopup =
@@ -4264,6 +4847,12 @@ modalSave.addEventListener("click", async () => {
 });
 
 if (isTauriEnv()) {
+  void listen<ImportProgressEvent>("playlist-import-progress", (event) => {
+    if (!importActive) return;
+    importProgress = event.payload;
+    renderImportPanelsAndFeedback();
+  });
+
   void listen<string>("miotune-hotkey", (event) => {
     switch (event.payload) {
       case "toggle-play":
@@ -4379,6 +4968,11 @@ if (isTauriEnv()) {
       }
       if (!updateModal.classList.contains("hidden")) {
         if (!updateModalLater.disabled) updateModalLater.click();
+        return;
+      }
+      if (activeImportPanel !== "none") {
+        activeImportPanel = "none";
+        renderImportPanelsAndFeedback();
         return;
       }
       if (activeView === "artist" || activeView === "album" || activeView === "playlist") {

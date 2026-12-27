@@ -504,6 +504,298 @@ body.is-android .app-shell {
   padding: 6px 4px;
 }
 
+/* Playlist Import Actions, Panels & Feedback */
+.playlists-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pill-btn.spotify-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: rgba(29, 185, 84, 0.14);
+  border: 1px solid rgba(29, 185, 84, 0.45);
+  color: #1ed760;
+}
+
+.pill-btn.spotify-pill:hover {
+  background-color: rgba(29, 185, 84, 0.24);
+}
+
+.pill-btn.spotify-solid {
+  background-color: #1db954;
+  border-color: #1db954;
+  color: #030303;
+  font-weight: 700;
+}
+
+.pill-btn.spotify-solid:hover {
+  background-color: #1ed760;
+}
+
+.playlists-header-actions .pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.import-panel.drag-over {
+  border-color: rgba(29, 185, 84, 0.75);
+  background-color: rgba(29, 185, 84, 0.08);
+}
+
+.import-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.import-panel-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.import-panel-title.spotify-text {
+  color: #1ed760;
+}
+
+.import-close-btn {
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
+}
+
+.import-panel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.import-text-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  background-color: rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.import-text-input:focus {
+  outline: none;
+  border-color: rgba(29, 185, 84, 0.65);
+}
+
+.import-select {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.import-select:focus {
+  outline: none;
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.import-pick-btn {
+  flex-shrink: 0;
+}
+
+.import-filename {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.import-filename.has-file {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.import-panel-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.import-feedback {
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.import-feedback.state-progress {
+  border-color: rgba(29, 185, 84, 0.38);
+  background-color: rgba(29, 185, 84, 0.08);
+}
+
+.import-feedback.state-ratelimit,
+.import-feedback.state-warning {
+  border-color: rgba(245, 158, 11, 0.45);
+  background-color: rgba(245, 158, 11, 0.1);
+}
+
+.import-feedback.state-success {
+  border-color: rgba(29, 185, 84, 0.45);
+  background-color: rgba(29, 185, 84, 0.11);
+}
+
+.import-feedback.state-error {
+  border-color: rgba(255, 0, 51, 0.48);
+  background-color: rgba(255, 0, 51, 0.12);
+}
+
+.import-fb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.import-fb-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.import-fb-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.import-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background-color: #1ed760;
+  flex-shrink: 0;
+  animation: importPulse 1.4s ease-in-out infinite;
+}
+
+.import-dot.warn {
+  background-color: #f59e0b;
+}
+
+@keyframes importPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.import-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.import-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: #1ed760;
+  transition: width 0.2s ease;
+}
+
+.import-progress-fill.warn {
+  background-color: #f59e0b;
+}
+
+.import-fb-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.import-fb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.import-unmatched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: rgba(0, 0, 0, 0.38);
+  border: 1px solid var(--border-subtle);
+}
+
+.import-unmatched-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.import-unmatched-label {
+  min-width: 0;
+  flex: 1;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.import-search-mini {
+  padding: 3px 10px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
 .playlist-card {
   display: flex;
   align-items: center;
@@ -1861,6 +2153,40 @@ body.is-android .app-shell {
     height: 40px;
     opacity: 1;
   }
+
+  .section-header {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .playlists-header-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .playlists-header-actions .pill-btn {
+    width: 100%;
+    padding: 9px 10px;
+    font-size: 12.5px;
+  }
+
+  .import-panel {
+    padding: 10px 12px;
+  }
+
+  .import-panel-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .import-text-input,
+  .import-select,
+  .import-panel-row .pill-btn {
+    width: 100%;
+    flex: none;
+  }
 }
 
 /* Tier 4: Landscape Car Head Unit (e.g. 1024x600) & Landscape Mobile (short height) */
@@ -1948,6 +2274,61 @@ body.is-android .app-shell {
     margin-top: 8px;
   }
 
+  /* Compact single-row Playlists header & import panel for short landscape car screens */
+  .section-header {
+    flex-wrap: nowrap;
+    margin-bottom: 10px;
+  }
+
+  .playlists-header-actions {
+    width: auto;
+    display: flex;
+    gap: 6px;
+  }
+
+  .playlists-header-actions .pill-btn {
+    width: auto;
+    padding: 6px 11px;
+    font-size: 12px;
+  }
+
+  .import-panel {
+    padding: 8px 10px;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .import-panel-row {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .import-text-input {
+    flex: 1 1 180px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .import-select {
+    width: auto;
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+
+  .import-panel-row .pill-btn {
+    width: auto;
+  }
+
+  .import-feedback {
+    padding: 8px 10px;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .playlist-import-bar {
+    margin-bottom: 10px;
+  }
+
   .player-inner {
     flex-wrap: nowrap;
     padding: 0 12px 6px;
@@ -1996,6 +2377,40 @@ body.is-android .app-shell {
     width: 40px;
     height: 40px;
     opacity: 1;
+  }
+
+  .section-header {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .playlists-header-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .playlists-header-actions .pill-btn {
+    width: 100%;
+    padding: 9px 10px;
+    font-size: 12.5px;
+  }
+
+  .import-panel {
+    padding: 10px 12px;
+  }
+
+  .import-panel-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .import-text-input,
+  .import-select,
+  .import-panel-row .pill-btn {
+    width: 100%;
+    flex: none;
   }
 }
 

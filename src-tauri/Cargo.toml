@@ -1,6 +1,6 @@
 [package]
 name = "miotune"
-version = "0.5.4"
+version = "0.6.0"
 description = "Lightweight, low-RAM, audio-only music player"
 authors = ["Aum"]
 edition = "2021"

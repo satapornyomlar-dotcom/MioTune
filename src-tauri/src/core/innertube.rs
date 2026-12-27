@@ -1016,7 +1016,7 @@ impl InnerTubeClient {
         Ok(episodes)
     }
 
-    async fn search_ytm_songs(&self, query: &str) -> Result<Vec<Track>, CoreError> {
+    pub(crate) async fn search_ytm_songs(&self, query: &str) -> Result<Vec<Track>, CoreError> {
         let body = json!({
             "context": Self::ytm_context(),
             "query": query,
@@ -1033,7 +1033,10 @@ impl InnerTubeClient {
         Ok(tracks)
     }
 
-    async fn search_youtube_fallback(&self, query: &str) -> Result<Vec<Track>, CoreError> {
+    pub(crate) async fn search_youtube_fallback(
+        &self,
+        query: &str,
+    ) -> Result<Vec<Track>, CoreError> {
         let body = json!({
             "context": Self::web_context(),
             "query": query,

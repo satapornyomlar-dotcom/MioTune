@@ -2,6 +2,10 @@ pub mod core;
 pub mod overlay;
 
 use crate::core::cache::{CacheStats, RollingCache, DEFAULT_CACHE_LIMIT_BYTES};
+use crate::core::spotify::{
+    fetch_spotify_embed, is_rate_limit_error, is_spotify_input, match_single_seed,
+    parse_csv_tracks, seed_dedup_key, ExternalTrackSeed, ImportProgressEvent, UnmatchedTrack,
+};
 use crate::core::storage::{LocalStore, SavedPlaylist};
 use crate::core::updater::{check_github_release, ReleaseUpdateInfo};
 use crate::core::{
@@ -31,8 +35,410 @@ struct AppState {
     stream_port: u16,
     overlay: Arc<OverlayController>,
     is_updating: AtomicBool,
+    is_importing: AtomicBool,
+    import_cancel: AtomicBool,
     #[cfg(desktop)]
     active_overlay_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistImportResult {
+    target: String,
+    source: String,
+    playlist: Option<SavedPlaylist>,
+    playlists: Vec<SavedPlaylist>,
+    liked_tracks: Option<Vec<Track>>,
+    total_requested: usize,
+    matched_count: usize,
+    skipped_count: usize,
+    unmatched: Vec<UnmatchedTrack>,
+    may_be_truncated: bool,
+    cancelled: bool,
+    rate_limited: bool,
+    notice: Option<String>,
+}
+
+struct ImportGuard<'a> {
+    is_importing: &'a AtomicBool,
+    import_cancel: &'a AtomicBool,
+}
+
+impl<'a> Drop for ImportGuard<'a> {
+    fn drop(&mut self) {
+        self.import_cancel.store(false, Ordering::SeqCst);
+        self.is_importing.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn sleep_interruptible(total_ms: u64, cancel: &AtomicBool) -> bool {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let step = (total_ms - elapsed).min(150);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        elapsed += step;
+    }
+    cancel.load(Ordering::SeqCst)
+}
+
+fn emit_import_progress(app: &tauri::AppHandle, ev: ImportProgressEvent) {
+    let _ = app.emit("playlist-import-progress", ev);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_external_seed_import(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source: &str,
+    target: &str,
+    playlist_id: Option<String>,
+    playlist_name: String,
+    seeds: Vec<ExternalTrackSeed>,
+    may_be_truncated: bool,
+) -> Result<PlaylistImportResult, String> {
+    const CHECKPOINT_EVERY: usize = 20;
+    const CHUNK_PACE_MS: u64 = 180;
+    const CIRCUIT_BREAKER_LIMIT: usize = 3;
+
+    let is_liked_target = target == "liked";
+    let display_name = if is_liked_target {
+        "Liked Songs".to_string()
+    } else if playlist_name.trim().is_empty() {
+        "Imported Playlist".to_string()
+    } else {
+        playlist_name.trim().to_string()
+    };
+
+    let existing_tracks: Vec<Track>;
+    let resolved_playlist_id: String;
+
+    if is_liked_target {
+        existing_tracks = state.store.list_liked();
+        resolved_playlist_id = String::new();
+    } else if let Some(existing_pl) = state
+        .store
+        .find_playlist_by_id_or_name(playlist_id.as_deref(), &display_name)
+    {
+        resolved_playlist_id = existing_pl.id;
+        existing_tracks = existing_pl.tracks;
+    } else {
+        resolved_playlist_id = playlist_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("pl_{ts}")
+            });
+        existing_tracks = Vec::new();
+    }
+
+    let mut existing_ids: HashSet<String> = existing_tracks.iter().map(|t| t.id.clone()).collect();
+    let mut existing_seed_keys: HashSet<String> = existing_tracks
+        .iter()
+        .map(|t| seed_dedup_key(&t.title, &t.artist))
+        .collect();
+
+    let total = seeds.len();
+    let mut processed = 0usize;
+    let mut matched_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut unmatched: Vec<UnmatchedTrack> = Vec::new();
+    let mut pending_flush: Vec<Track> = Vec::new();
+    let mut consecutive_rate_limits = 0usize;
+    let mut cancelled = false;
+    let mut rate_limited = false;
+    let mut latest_playlist: Option<SavedPlaylist> = None;
+
+    emit_import_progress(
+        app,
+        ImportProgressEvent {
+            phase: "matching".into(),
+            playlist_name: display_name.clone(),
+            processed: 0,
+            total,
+            matched: 0,
+            skipped: 0,
+            failed: 0,
+            current_track: String::new(),
+            detail: "Matching tracks on YouTube Music...".into(),
+        },
+    );
+
+    let mut idx = 0usize;
+    while idx < total {
+        if state.import_cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+
+        // Collect up to 2 non-duplicate seeds for controlled concurrency
+        let mut batch: Vec<ExternalTrackSeed> = Vec::with_capacity(2);
+        while idx < total && batch.len() < 2 {
+            let seed = &seeds[idx];
+            idx += 1;
+            let key = seed_dedup_key(&seed.title, &seed.artist);
+            if !key.is_empty() && existing_seed_keys.contains(&key) {
+                skipped_count += 1;
+                processed += 1;
+                continue;
+            }
+            batch.push(seed.clone());
+        }
+
+        if batch.is_empty() {
+            emit_import_progress(
+                app,
+                ImportProgressEvent {
+                    phase: "matching".into(),
+                    playlist_name: display_name.clone(),
+                    processed,
+                    total,
+                    matched: matched_count,
+                    skipped: skipped_count,
+                    failed: unmatched.len(),
+                    current_track: String::new(),
+                    detail: "Skipping already imported tracks...".into(),
+                },
+            );
+            continue;
+        }
+
+        let current_label = if batch[0].artist.is_empty() {
+            batch[0].title.clone()
+        } else {
+            format!("{} — {}", batch[0].artist, batch[0].title)
+        };
+        emit_import_progress(
+            app,
+            ImportProgressEvent {
+                phase: "matching".into(),
+                playlist_name: display_name.clone(),
+                processed,
+                total,
+                matched: matched_count,
+                skipped: skipped_count,
+                failed: unmatched.len(),
+                current_track: current_label,
+                detail: "Matching tracks on YouTube Music...".into(),
+            },
+        );
+
+        let results: Vec<(ExternalTrackSeed, Result<Option<Track>, crate::core::CoreError>)> =
+            if batch.len() == 2 {
+                let s0 = batch[0].clone();
+                let s1 = batch[1].clone();
+                let (r0, r1) = tokio::join!(
+                    match_single_seed(&state.provider, &s0),
+                    match_single_seed(&state.provider, &s1)
+                );
+                vec![(s0, r0), (s1, r1)]
+            } else {
+                let s0 = batch[0].clone();
+                let r0 = match_single_seed(&state.provider, &s0).await;
+                vec![(s0, r0)]
+            };
+
+        for (seed, mut res) in results {
+            if state.import_cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+
+            // Exponential backoff retry on HTTP 429 + Circuit Breaker protection
+            if matches!(&res, Err(err) if is_rate_limit_error(err)) {
+                consecutive_rate_limits += 1;
+                if consecutive_rate_limits >= CIRCUIT_BREAKER_LIMIT {
+                    rate_limited = true;
+                    break;
+                }
+
+                let backoff_ms = match consecutive_rate_limits {
+                    1 => 2_000,
+                    _ => 5_000,
+                };
+                emit_import_progress(
+                    app,
+                    ImportProgressEvent {
+                        phase: "rate_limited".into(),
+                        playlist_name: display_name.clone(),
+                        processed,
+                        total,
+                        matched: matched_count,
+                        skipped: skipped_count,
+                        failed: unmatched.len(),
+                        current_track: seed.title.clone(),
+                        detail: format!(
+                            "YouTube Music rate-limited requests — pausing {}s before retrying...",
+                            backoff_ms / 1000
+                        ),
+                    },
+                );
+                if sleep_interruptible(backoff_ms, &state.import_cancel).await {
+                    cancelled = true;
+                    break;
+                }
+
+                res = match_single_seed(&state.provider, &seed).await;
+                if matches!(&res, Err(retry_err) if is_rate_limit_error(retry_err)) {
+                    consecutive_rate_limits += 1;
+                    if consecutive_rate_limits >= CIRCUIT_BREAKER_LIMIT {
+                        rate_limited = true;
+                        break;
+                    }
+                }
+            }
+
+            processed += 1;
+            match res {
+                Ok(Some(track)) => {
+                    consecutive_rate_limits = 0;
+                    if existing_ids.insert(track.id.clone()) {
+                        existing_seed_keys.insert(seed_dedup_key(&seed.title, &seed.artist));
+                        existing_seed_keys.insert(seed_dedup_key(&track.title, &track.artist));
+                        pending_flush.push(track);
+                        matched_count += 1;
+                    } else {
+                        skipped_count += 1;
+                    }
+                }
+                Ok(None) => {
+                    consecutive_rate_limits = 0;
+                    unmatched.push(UnmatchedTrack {
+                        title: seed.title,
+                        artist: seed.artist,
+                    });
+                }
+                Err(_) => {
+                    unmatched.push(UnmatchedTrack {
+                        title: seed.title,
+                        artist: seed.artist,
+                    });
+                }
+            }
+        }
+
+        // Checkpoint flush every 20 newly matched tracks so background kills or cancellations keep progress
+        if pending_flush.len() >= CHECKPOINT_EVERY {
+            if is_liked_target {
+                let _ = state.store.add_liked_bulk(&pending_flush);
+            } else if let Ok((pl, _)) =
+                state
+                    .store
+                    .merge_playlist_tracks(&resolved_playlist_id, &display_name, &pending_flush)
+            {
+                latest_playlist = Some(pl);
+            }
+            pending_flush.clear();
+        }
+
+        if cancelled || rate_limited {
+            break;
+        }
+
+        if idx < total && sleep_interruptible(CHUNK_PACE_MS, &state.import_cancel).await {
+            cancelled = true;
+            break;
+        }
+    }
+
+    emit_import_progress(
+        app,
+        ImportProgressEvent {
+            phase: "saving".into(),
+            playlist_name: display_name.clone(),
+            processed,
+            total,
+            matched: matched_count,
+            skipped: skipped_count,
+            failed: unmatched.len(),
+            current_track: String::new(),
+            detail: "Saving imported tracks...".into(),
+        },
+    );
+
+    // Final flush
+    let liked_tracks = if is_liked_target {
+        if !pending_flush.is_empty() {
+            let (_, updated) = state
+                .store
+                .add_liked_bulk(&pending_flush)
+                .map_err(|e| e.to_string())?;
+            Some(updated)
+        } else {
+            Some(state.store.list_liked())
+        }
+    } else {
+        if !pending_flush.is_empty() {
+            let (pl, _) = state
+                .store
+                .merge_playlist_tracks(&resolved_playlist_id, &display_name, &pending_flush)
+                .map_err(|e| e.to_string())?;
+            latest_playlist = Some(pl);
+        } else if latest_playlist.is_none() && (matched_count > 0 || skipped_count > 0) {
+            latest_playlist = state
+                .store
+                .find_playlist_by_id_or_name(Some(&resolved_playlist_id), &display_name);
+        }
+        None
+    };
+
+    let playlists = state.store.list_playlists();
+
+    let notice = if rate_limited {
+        Some(format!(
+            "Paused early due to YouTube Music rate limits. Saved {} matched track(s) — wait a minute and import again to resume remaining tracks automatically.",
+            matched_count
+        ))
+    } else if cancelled {
+        Some(format!(
+            "Import cancelled. Saved {} matched track(s) so far.",
+            matched_count
+        ))
+    } else if may_be_truncated {
+        Some("Spotify link embeds provide up to the first 100 tracks. If this playlist has more than 100 tracks, export it as a .CSV (e.g. via Exportify) and use Import CSV to get everything.".into())
+    } else {
+        None
+    };
+
+    emit_import_progress(
+        app,
+        ImportProgressEvent {
+            phase: "done".into(),
+            playlist_name: display_name,
+            processed,
+            total,
+            matched: matched_count,
+            skipped: skipped_count,
+            failed: unmatched.len(),
+            current_track: String::new(),
+            detail: "Done".into(),
+        },
+    );
+
+    Ok(PlaylistImportResult {
+        target: if is_liked_target {
+            "liked".into()
+        } else {
+            "playlist".into()
+        },
+        source: source.to_string(),
+        playlist: latest_playlist,
+        playlists,
+        liked_tracks,
+        total_requested: total,
+        matched_count,
+        skipped_count,
+        unmatched,
+        may_be_truncated,
+        cancelled,
+        rate_limited,
+        notice,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -462,6 +868,223 @@ async fn import_playlist(
 }
 
 #[tauri::command]
+async fn import_external_link(
+    url_or_id: String,
+    target: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaylistImportResult, String> {
+    let trimmed = url_or_id.trim();
+    if trimmed.is_empty() {
+        return Err("Please paste a Spotify or YouTube playlist link.".into());
+    }
+
+    if state
+        .is_importing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Another import is already in progress. Cancel it or wait for it to finish.".into());
+    }
+    state.import_cancel.store(false, Ordering::SeqCst);
+    let _guard = ImportGuard {
+        is_importing: &state.is_importing,
+        import_cancel: &state.import_cancel,
+    };
+
+    let resolved_target = if target.as_deref() == Some("liked") {
+        "liked"
+    } else {
+        "playlist"
+    };
+
+    if is_spotify_input(trimmed) {
+        emit_import_progress(
+            &app,
+            ImportProgressEvent {
+                phase: "fetching".into(),
+                playlist_name: "Spotify".into(),
+                processed: 0,
+                total: 0,
+                matched: 0,
+                skipped: 0,
+                failed: 0,
+                current_track: String::new(),
+                detail: "Fetching track list from Spotify...".into(),
+            },
+        );
+
+        let external = fetch_spotify_embed(trimmed)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        if state.import_cancel.load(Ordering::SeqCst) {
+            return Ok(PlaylistImportResult {
+                target: resolved_target.into(),
+                source: "spotify_link".into(),
+                playlist: None,
+                playlists: state.store.list_playlists(),
+                liked_tracks: None,
+                total_requested: external.tracks.len(),
+                matched_count: 0,
+                skipped_count: 0,
+                unmatched: Vec::new(),
+                may_be_truncated: false,
+                cancelled: true,
+                rate_limited: false,
+                notice: Some("Import cancelled.".into()),
+            });
+        }
+
+        run_external_seed_import(
+            &app,
+            &state,
+            "spotify_link",
+            resolved_target,
+            Some(external.id),
+            external.name,
+            external.tracks,
+            external.may_be_truncated,
+        )
+        .await
+    } else {
+        emit_import_progress(
+            &app,
+            ImportProgressEvent {
+                phase: "fetching".into(),
+                playlist_name: "YouTube Playlist".into(),
+                processed: 0,
+                total: 0,
+                matched: 0,
+                skipped: 0,
+                failed: 0,
+                current_track: String::new(),
+                detail: "Fetching YouTube playlist tracks...".into(),
+            },
+        );
+
+        let imported = state
+            .provider
+            .get_playlist(trimmed)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let total = imported.tracks.len();
+        let (playlist, playlists, liked_tracks, matched_count, skipped_count) =
+            if resolved_target == "liked" {
+                let (added, updated_liked) = state
+                    .store
+                    .add_liked_bulk(&imported.tracks)
+                    .map_err(|err| err.to_string())?;
+                (
+                    None,
+                    state.store.list_playlists(),
+                    Some(updated_liked),
+                    added,
+                    total.saturating_sub(added),
+                )
+            } else {
+                let before_count = state
+                    .store
+                    .find_playlist_by_id_or_name(Some(&imported.id), &imported.name)
+                    .map(|p| p.tracks.len())
+                    .unwrap_or(0);
+                let (pl, all_pls) = state
+                    .store
+                    .merge_playlist_tracks(&imported.id, &imported.name, &imported.tracks)
+                    .map_err(|err| err.to_string())?;
+                let added = pl.tracks.len().saturating_sub(before_count);
+                (
+                    Some(pl),
+                    all_pls,
+                    None,
+                    added,
+                    total.saturating_sub(added),
+                )
+            };
+
+        emit_import_progress(
+            &app,
+            ImportProgressEvent {
+                phase: "done".into(),
+                playlist_name: imported.name,
+                processed: total,
+                total,
+                matched: matched_count,
+                skipped: skipped_count,
+                failed: 0,
+                current_track: String::new(),
+                detail: "Done".into(),
+            },
+        );
+
+        Ok(PlaylistImportResult {
+            target: resolved_target.into(),
+            source: "youtube_link".into(),
+            playlist,
+            playlists,
+            liked_tracks,
+            total_requested: total,
+            matched_count,
+            skipped_count,
+            unmatched: Vec::new(),
+            may_be_truncated: false,
+            cancelled: false,
+            rate_limited: false,
+            notice: None,
+        })
+    }
+}
+
+#[tauri::command]
+async fn import_csv_tracks(
+    csv_content: String,
+    playlist_name: String,
+    target: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaylistImportResult, String> {
+    let seeds = parse_csv_tracks(&csv_content).map_err(|err| err.to_string())?;
+
+    if state
+        .is_importing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Another import is already in progress. Cancel it or wait for it to finish.".into());
+    }
+    state.import_cancel.store(false, Ordering::SeqCst);
+    let _guard = ImportGuard {
+        is_importing: &state.is_importing,
+        import_cancel: &state.import_cancel,
+    };
+
+    let resolved_target = if target.as_deref() == Some("liked") {
+        "liked"
+    } else {
+        "playlist"
+    };
+
+    run_external_seed_import(
+        &app,
+        &state,
+        "csv",
+        resolved_target,
+        None,
+        playlist_name,
+        seeds,
+        false,
+    )
+    .await
+}
+
+#[tauri::command]
+fn cancel_playlist_import(state: State<'_, AppState>) -> bool {
+    state.import_cancel.store(true, Ordering::SeqCst);
+    state.is_importing.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
 async fn list_playlists(state: State<'_, AppState>) -> Result<Vec<SavedPlaylist>, String> {
     Ok(state.store.list_playlists())
 }
@@ -764,6 +1387,7 @@ fn overlay_return_to_previous_app(
 fn prepare_for_update(updating: bool, state: State<'_, AppState>) {
     state.is_updating.store(updating, Ordering::SeqCst);
     if updating {
+        state.import_cancel.store(true, Ordering::SeqCst);
         state.cache.cancel_other_downloads("");
         state.overlay.destroy();
     }
@@ -1064,6 +1688,8 @@ pub fn run() {
                 stream_port,
                 overlay,
                 is_updating: AtomicBool::new(false),
+                is_importing: AtomicBool::new(false),
+                import_cancel: AtomicBool::new(false),
                 #[cfg(desktop)]
                 active_overlay_shortcut: Mutex::new(None),
             });
@@ -1132,6 +1758,9 @@ pub fn run() {
             list_liked_tracks,
             toggle_like_track,
             import_playlist,
+            import_external_link,
+            import_csv_tracks,
+            cancel_playlist_import,
             list_playlists,
             delete_playlist,
             create_playlist,

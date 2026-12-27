@@ -155,7 +155,97 @@
                 </button>
                 <h1 id="list-heading" class="section-title">Home</h1>
               </div>
+
+              <div id="playlists-header-actions" class="playlists-header-actions hidden">
+                <button
+                  id="playlist-link-toggle-btn"
+                  class="pill-btn spotify-pill"
+                  type="button"
+                  title="Import a public Spotify or YouTube playlist / album link"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.59 14.42a.62.62 0 0 1-.86.21c-2.35-1.44-5.31-1.76-8.8-.96a.62.62 0 1 1-.28-1.22c3.82-.87 7.1-.5 9.73 1.11.29.18.39.56.21.86zm1.22-2.72a.78.78 0 0 1-1.07.26c-2.69-1.65-6.79-2.13-9.97-1.17a.78.78 0 0 1-.45-1.49c3.63-1.1 8.15-.57 11.23 1.33.37.22.48.7.26 1.07zm.11-2.83C14.7 8.95 9.38 8.78 6.3 9.71a.93.93 0 1 1-.54-1.78c3.54-1.07 9.41-.86 13.12 1.34a.93.93 0 0 1-.96 1.6z"/>
+                  </svg>
+                  <span>Import Link</span>
+                </button>
+                <button
+                  id="playlist-csv-toggle-btn"
+                  class="pill-btn outline"
+                  type="button"
+                  title="Import playlists with 100+ tracks, Private playlists, or Liked Songs via CSV"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <path d="M12 18v-6" />
+                    <path d="M9 15l3-3 3 3" />
+                  </svg>
+                  <span>Import CSV</span>
+                </button>
+              </div>
             </div>
+
+            <div id="playlist-import-feedback" class="import-feedback hidden" role="status" aria-live="polite"></div>
+
+            <!-- Expandable Spotify / YouTube Link Import Panel -->
+            <form id="playlist-link-panel" class="import-panel hidden">
+              <div class="import-panel-head">
+                <span class="import-panel-title spotify-text">Import from Spotify or YouTube Link</span>
+                <button id="playlist-link-close" class="btn-icon import-close-btn" type="button" aria-label="Close link importer">✕</button>
+              </div>
+              <div class="import-panel-row">
+                <input
+                  id="playlist-link-input"
+                  class="search-input import-text-input"
+                  type="text"
+                  placeholder="Paste open.spotify.com/playlist/... or YouTube playlist link"
+                  autocomplete="off"
+                />
+                <select id="playlist-link-target" class="import-select" aria-label="Import destination">
+                  <option value="playlist">Save as Playlist</option>
+                  <option value="liked">Add to Liked Songs</option>
+                </select>
+                <button id="playlist-link-submit" class="pill-btn spotify-solid" type="submit">Import</button>
+              </div>
+              <div class="import-panel-hint">
+                Public Spotify links import up to 100 tracks. For 100+ tracks, Private playlists, or Liked Songs, use <strong>Import CSV</strong>.
+              </div>
+            </form>
+
+            <!-- Expandable CSV Import Panel (Exportify / Standard CSV) -->
+            <form id="playlist-csv-panel" class="import-panel hidden">
+              <div class="import-panel-head">
+                <span class="import-panel-title">Import from CSV (Exportify / Standard CSV)</span>
+                <button id="playlist-csv-close" class="btn-icon import-close-btn" type="button" aria-label="Close CSV importer">✕</button>
+              </div>
+              <div class="import-panel-row">
+                <input
+                  id="playlist-csv-file"
+                  class="hidden"
+                  type="file"
+                  accept=".csv,text/csv,text/comma-separated-values,application/csv,application/vnd.ms-excel,text/plain"
+                />
+                <button id="playlist-csv-pick-btn" class="pill-btn outline import-pick-btn" type="button">Choose .CSV File</button>
+                <span id="playlist-csv-filename" class="import-filename">No file selected</span>
+              </div>
+              <div class="import-panel-row">
+                <select id="playlist-csv-target" class="import-select" aria-label="CSV import destination">
+                  <option value="playlist">Save as Playlist</option>
+                  <option value="liked">Add to Liked Songs</option>
+                </select>
+                <input
+                  id="playlist-csv-name"
+                  class="search-input import-text-input"
+                  type="text"
+                  placeholder="Playlist name (auto-filled from file name)"
+                  autocomplete="off"
+                />
+                <button id="playlist-csv-submit" class="pill-btn active" type="submit" disabled>Start Import</button>
+              </div>
+              <div class="import-panel-hint">
+                Supports unlimited tracks, Private playlists &amp; Liked Songs exported from Exportify. Re-importing skips existing tracks automatically.
+              </div>
+            </form>
 
             <div id="radio-chips-bar" class="chips-bar hidden" aria-label="Radio filters"></div>
 

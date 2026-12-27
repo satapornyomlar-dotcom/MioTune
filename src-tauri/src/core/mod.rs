@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod innertube;
 pub mod piped;
+pub mod spotify;
 pub mod storage;
 #[cfg_attr(not(any(target_os = "android", target_os = "windows")), allow(dead_code))]
 pub mod stream_server;

@@ -221,6 +221,118 @@ impl LocalStore {
         Ok((liked, list))
     }
 
+    pub fn find_playlist_by_id_or_name(
+        &self,
+        id: Option<&str>,
+        name: &str,
+    ) -> Option<SavedPlaylist> {
+        let Ok(_guard) = self.lock.lock() else {
+            return None;
+        };
+        let list = self.read_playlists_unlocked();
+        if let Some(target_id) = id.filter(|s| !s.trim().is_empty()) {
+            if let Some(found) = list.iter().find(|p| p.id == target_id) {
+                return Some(found.clone());
+            }
+        }
+        let norm_name = name.trim().to_lowercase();
+        if !norm_name.is_empty() {
+            if let Some(found) = list
+                .iter()
+                .find(|p| p.name.trim().to_lowercase() == norm_name)
+            {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    /// Merges tracks into an existing playlist (by ID or case-insensitive name) or creates a new one,
+    /// deduplicating by track ID while preserving existing track order.
+    pub fn merge_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        name: &str,
+        new_tracks: &[Track],
+    ) -> Result<(SavedPlaylist, Vec<SavedPlaylist>), CoreError> {
+        let trimmed_name = name.trim();
+        let display_name = if trimmed_name.is_empty() {
+            "Imported Playlist"
+        } else {
+            trimmed_name
+        };
+
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_playlists_unlocked();
+
+        let by_id = if !playlist_id.trim().is_empty() {
+            list.iter().position(|p| p.id == playlist_id)
+        } else {
+            None
+        };
+        let existing_idx = by_id.or_else(|| {
+            let norm = display_name.to_lowercase();
+            list.iter().position(|p| p.name.trim().to_lowercase() == norm)
+        });
+
+        let updated = if let Some(idx) = existing_idx {
+            let pl = &mut list[idx];
+            for track in new_tracks {
+                if !pl.tracks.iter().any(|t| t.id == track.id) {
+                    pl.tracks.push(track.clone());
+                }
+            }
+            pl.clone()
+        } else {
+            let resolved_id = if playlist_id.trim().is_empty() {
+                format!("pl_{}", now_ms())
+            } else {
+                playlist_id.trim().to_string()
+            };
+            let mut deduped = Vec::with_capacity(new_tracks.len());
+            for track in new_tracks {
+                if !deduped.iter().any(|t: &Track| t.id == track.id) {
+                    deduped.push(track.clone());
+                }
+            }
+            let created = SavedPlaylist {
+                id: resolved_id,
+                name: display_name.to_string(),
+                tracks: deduped,
+            };
+            list.insert(0, created.clone());
+            created
+        };
+
+        self.write_json_unlocked(&self.playlists_path(), &list)?;
+        Ok((updated, list))
+    }
+
+    /// Appends tracks into Liked Songs while skipping any track IDs already present.
+    pub fn add_liked_bulk(&self, new_tracks: &[Track]) -> Result<(usize, Vec<Track>), CoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut list = self.read_liked_unlocked();
+        let mut added = 0usize;
+
+        for track in new_tracks {
+            if !list.iter().any(|t| t.id == track.id) {
+                list.push(track.clone());
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.write_json_unlocked(&self.liked_path(), &list)?;
+        }
+        Ok((added, list))
+    }
+
     fn read_liked_unlocked(&self) -> Vec<Track> {
         fs::read_to_string(self.liked_path())
             .ok()
