@@ -154,6 +154,18 @@ impl RollingCache {
         provider: Option<Arc<CompositeProvider>>,
     ) -> Self {
         let _ = fs::create_dir_all(&dir);
+        // Clean up stale partial/temp files left behind if a previous session was killed during update/download
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("part") | Some("tmp")
+                ) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -971,6 +983,15 @@ impl RollingCache {
                 if let Some(bytes) = read_raw_bytes(&self.audio_path(&safe_key), cursor, chunk_end) {
                     return Some(bytes);
                 }
+                // Brief pause if Windows is mid-rename/copy from .part -> .audio
+                if !active.finished.load(Ordering::Acquire)
+                    && !active.failed.load(Ordering::Acquire)
+                    && last_progress.elapsed() < Duration::from_secs(20)
+                    && wait_start.elapsed() < Duration::from_secs(45)
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             }
 
             if active.finished.load(Ordering::Acquire) {
@@ -1056,6 +1077,9 @@ impl RollingCache {
 
         let (start, end, is_partial) = compute_range(range_header, total)?;
 
+        let wait_start = Instant::now();
+        let mut last_progress = wait_start;
+        let mut last_written = active.written_bytes.load(Ordering::Acquire);
         loop {
             if active.cancelled.load(Ordering::Acquire) {
                 return None;
@@ -1063,6 +1087,10 @@ impl RollingCache {
 
             let notified = active.notify.notified();
             let written = active.written_bytes.load(Ordering::Acquire);
+            if written > last_written {
+                last_written = written;
+                last_progress = Instant::now();
+            }
 
             if written > start {
                 let avail_end = end.min(written - 1);
@@ -1086,6 +1114,14 @@ impl RollingCache {
                 ) {
                     return Some(slice);
                 }
+                if !active.finished.load(Ordering::Acquire)
+                    && !active.failed.load(Ordering::Acquire)
+                    && last_progress.elapsed() < Duration::from_secs(20)
+                    && wait_start.elapsed() < Duration::from_secs(45)
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             }
 
             if active.finished.load(Ordering::Acquire) {
@@ -1101,12 +1137,13 @@ impl RollingCache {
                 return None;
             }
 
-            if tokio::time::timeout(Duration::from_secs(15), notified)
-                .await
-                .is_err()
+            if last_progress.elapsed() >= Duration::from_secs(20)
+                || wait_start.elapsed() >= Duration::from_secs(45)
             {
                 return None;
             }
+
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
         }
     }
 

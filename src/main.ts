@@ -1389,7 +1389,17 @@ async function performPendingUpdate(): Promise<void> {
     let downloadedBytes = 0;
 
     try {
-      // Release native overlay handles & allow CloseRequested to exit cleanly for Windows MSI/NSIS
+      // Stop active playback & pending retries so WebView2 releases stream handles before silent install
+      if (recoveryTimer !== null) {
+        window.clearTimeout(recoveryTimer);
+        recoveryTimer = null;
+      }
+      currentAudioLoaded = false;
+      audioEl.pause();
+      audioEl.removeAttribute("src");
+      setPlayIcon(false);
+
+      // Release native overlay handles, cancel background downloads & allow clean exit for Windows silent installer
       await invoke("prepare_for_update", { updating: true }).catch(() => {});
 
       await pendingDesktopUpdate.downloadAndInstall((event) => {
@@ -1410,7 +1420,7 @@ async function performPendingUpdate(): Promise<void> {
         } else if (event.event === "Finished") {
           updateProgressFill.style.width = "100%";
           updateModalConfirm.textContent = "Installing...";
-          updateModalDesc.textContent = "Installing update... MioTune will restart automatically.";
+          updateModalDesc.textContent = "Installing update silently... MioTune will restart automatically.";
           updateProgressLabel.textContent = "100% — Installing...";
         }
       });

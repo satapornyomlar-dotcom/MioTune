@@ -78,16 +78,11 @@ struct TogglePlaylistTrackResult {
 }
 
 fn protocol_url_for_key(key: &str, stream_port: u16) -> String {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     {
         if stream_port > 0 {
             return format!("http://127.0.0.1:{stream_port}/track/{key}");
         }
-        format!("http://miotune.localhost/track/{key}")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = stream_port;
         format!("http://miotune.localhost/track/{key}")
     }
     #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -769,6 +764,7 @@ fn overlay_return_to_previous_app(
 fn prepare_for_update(updating: bool, state: State<'_, AppState>) {
     state.is_updating.store(updating, Ordering::SeqCst);
     if updating {
+        state.cache.cancel_other_downloads("");
         state.overlay.destroy();
     }
 }
@@ -993,6 +989,7 @@ pub fn run() {
                         .header("Content-Type", slice.mime_type)
                         .header("Accept-Ranges", "bytes")
                         .header("Content-Length", slice.data.len().to_string())
+                        .header("Cache-Control", "no-store")
                         .header("Access-Control-Allow-Origin", "*")
                         .header(
                             "Access-Control-Expose-Headers",
@@ -1041,7 +1038,7 @@ pub fn run() {
                 Some(Arc::clone(&provider)),
             ));
 
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "windows"))]
             let stream_port = match std::net::TcpListener::bind("127.0.0.1:0") {
                 Ok(listener) => {
                     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -1054,7 +1051,7 @@ pub fn run() {
                 }
                 Err(_) => 0,
             };
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "windows")))]
             let stream_port: u16 = 0;
 
             let overlay = Arc::new(OverlayController::new(data_dir.clone()));
@@ -1089,9 +1086,11 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let state = window.app_handle().state::<AppState>();
-                    // Allow clean process exit when auto-updater installer is replacing binaries
+                    // Allow clean process exit (including tray icon) when auto-updater installer is replacing binaries
                     if state.is_updating.load(Ordering::SeqCst) {
+                        state.cache.cancel_other_downloads("");
                         state.overlay.destroy();
+                        window.app_handle().exit(0);
                         return;
                     }
                     if !state.overlay.return_to_previous_app(window.app_handle()) {
