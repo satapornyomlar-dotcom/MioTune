@@ -171,6 +171,205 @@ jobs:
           manifest.write_text(text, encoding="utf-8")
           print("Patched AndroidManifest.xml cleanly:")
           print(text)
+          import textwrap
+          main_act = Path("src-tauri/gen/android/app/src/main/java/com/miotune/app/MainActivity.kt")
+          if main_act.exists():
+              kt_code = textwrap.dedent("""\
+              package com.miotune.app
+
+              import android.content.Intent
+              import android.media.MediaMetadata
+              import android.media.session.MediaSession
+              import android.media.session.PlaybackState
+              import android.os.Bundle
+              import android.view.KeyEvent
+              import android.view.View
+              import android.view.ViewGroup
+              import android.webkit.JavascriptInterface
+              import android.webkit.WebView
+
+              class MainActivity : TauriActivity() {
+                private var mediaSession: MediaSession? = null
+                private var cachedWebView: WebView? = null
+                private var bridgeAttached = false
+
+                override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setupNativeMediaSession()
+                  window.decorView.post { attachBridgeIfReady() }
+                }
+
+                override fun onResume() {
+                  super.onResume()
+                  window.decorView.post { attachBridgeIfReady() }
+                  mediaSession?.isActive = true
+                }
+
+                override fun onDestroy() {
+                  mediaSession?.isActive = false
+                  mediaSession?.release()
+                  mediaSession = null
+                  super.onDestroy()
+                }
+
+                private fun setupNativeMediaSession() {
+                  val session = MediaSession(this, "MioTuneMediaSession")
+                  @Suppress("DEPRECATION")
+                  session.setFlags(
+                    MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+                  )
+                  session.setCallback(object : MediaSession.Callback() {
+                    override fun onPlay() {
+                      sendMediaAction("play")
+                    }
+
+                    override fun onPause() {
+                      sendMediaAction("pause")
+                    }
+
+                    override fun onSkipToNext() {
+                      sendMediaAction("next")
+                    }
+
+                    override fun onSkipToPrevious() {
+                      sendMediaAction("prev")
+                    }
+
+                    override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                      @Suppress("DEPRECATION")
+                      val event = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                      if (event != null && event.action == KeyEvent.ACTION_DOWN) {
+                        when (event.keyCode) {
+                          KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                            sendMediaAction("next")
+                            return true
+                          }
+                          KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                            sendMediaAction("prev")
+                            return true
+                          }
+                          KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            sendMediaAction("toggle")
+                            return true
+                          }
+                          KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                            sendMediaAction("play")
+                            return true
+                          }
+                          KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                            sendMediaAction("pause")
+                            return true
+                          }
+                        }
+                      }
+                      return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                  })
+                  mediaSession = session
+                  updateNativePlaybackState(false)
+                  session.isActive = true
+                }
+
+                private fun updateNativePlaybackState(isPlaying: Boolean) {
+                  val actions =
+                    PlaybackState.ACTION_PLAY or
+                    PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_PLAY_PAUSE or
+                    PlaybackState.ACTION_SKIP_TO_NEXT or
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                  val state = PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(
+                      if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                      PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                      if (isPlaying) 1.0f else 0.0f
+                    )
+                    .build()
+                  mediaSession?.setPlaybackState(state)
+                  mediaSession?.isActive = true
+                }
+
+                private fun findWebView(view: View?): WebView? {
+                  if (view == null) return null
+                  if (view is WebView) return view
+                  if (view is ViewGroup) {
+                    for (i in 0 until view.childCount) {
+                      val found = findWebView(view.getChildAt(i))
+                      if (found != null) return found
+                    }
+                  }
+                  return null
+                }
+
+                private fun attachBridgeIfReady() {
+                  if (bridgeAttached) return
+                  val wv = cachedWebView ?: findWebView(window.decorView)?.also { cachedWebView = it }
+                  if (wv != null) {
+                    wv.addJavascriptInterface(AndroidMediaBridge(), "MioTuneAndroid")
+                    bridgeAttached = true
+                  }
+                }
+
+                private fun sendMediaAction(action: String) {
+                  runOnUiThread {
+                    attachBridgeIfReady()
+                    val wv = cachedWebView ?: findWebView(window.decorView)?.also { cachedWebView = it }
+                    wv?.evaluateJavascript(
+                      "window.__miotuneMediaAction && window.__miotuneMediaAction('$action')",
+                      null
+                    )
+                  }
+                }
+
+                override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                  if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (event.keyCode) {
+                      KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                        sendMediaAction("next")
+                        return true
+                      }
+                      KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                        sendMediaAction("prev")
+                        return true
+                      }
+                      KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                        sendMediaAction("toggle")
+                        return true
+                      }
+                      KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                        sendMediaAction("play")
+                        return true
+                      }
+                      KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                        sendMediaAction("pause")
+                        return true
+                      }
+                    }
+                  }
+                  return super.dispatchKeyEvent(event)
+                }
+
+                inner class AndroidMediaBridge {
+                  @JavascriptInterface
+                  fun updatePlayback(title: String, artist: String, isPlaying: Boolean) {
+                    runOnUiThread {
+                      val meta = MediaMetadata.Builder()
+                        .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                        .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+                        .putString(MediaMetadata.METADATA_KEY_ALBUM, "MioTune")
+                        .build()
+                      mediaSession?.setMetadata(meta)
+                      updateNativePlaybackState(isPlaying)
+                    }
+                  }
+                }
+              }
+              """)
+              main_act.write_text(kt_code, encoding="utf-8")
+              print("Patched MainActivity.kt with native MediaSession cleanly.")
+          else:
+              print("WARNING: MainActivity.kt not found at:", main_act)
           PY
 
       - name: Build Universal Android APK (arm64-v8a + armeabi-v7a)
