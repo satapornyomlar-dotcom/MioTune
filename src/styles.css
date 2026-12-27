@@ -74,6 +74,11 @@ body.lite-ui .topbar {
     var(--bg-base);
 }
 
+/* Keep topbar safely below Android status bar & notification pull-down zone (tablets / car head units) */
+body.is-android .app-shell {
+  padding-top: max(env(safe-area-inset-top, 0px), 34px);
+}
+
 /* Topbar */
 .topbar {
   display: flex;
